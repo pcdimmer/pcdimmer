@@ -288,6 +288,7 @@ begin
 	    end;
 	  end;
 	  LReg.CloseKey;
+	  LReg.Free;
   end;
 end;
 
@@ -336,6 +337,7 @@ begin
     end;
   end;
   LReg.CloseKey;
+  LReg.Free;
 end;
 
 procedure Tkonsolensteuerung.FormClose(Sender: TObject;
@@ -367,6 +369,7 @@ begin
 	    end;
 	  end;
 	  LReg.CloseKey;
+	  LReg.Free;
 end;
 
 procedure Tkonsolensteuerung.Button4Click(Sender: TObject);

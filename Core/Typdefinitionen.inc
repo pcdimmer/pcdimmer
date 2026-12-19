@@ -753,28 +753,6 @@
     usesinus:boolean;
   end;
 
-  TDimmerKernelChannel = Record
-    ChannelType:Byte; // 0=Normaler Dimmer, 1=Audiodateilautstärke, 2=Szenenbefehle
-    Index:Integer;
-    IndexGUID:TGUID;
-    BefehlTyp:TGUID;
-    Start:boolean;
-    channel:Word;
-    SetStartvalue:boolean;
-    channel_startvalue:Word;
-    channel_endvalue:Word;
-    channel_fadetime:Cardinal;
-    channel_delay:Cardinal;
-    channel_steps:Word;
-    channel_increase:Cardinal;
-    CurrentValue:Word;
-    DeleteChannel:Boolean;
-    DontSetValues:Boolean;
-    IsDelayedChan:Boolean;
-    IsPanTiltChannel:Boolean;
-    FineChannel:Word;
-    FadeDirection:Byte;
-  end;
 
   TSubmasterfader = record
     active:array[1..chan] of boolean;

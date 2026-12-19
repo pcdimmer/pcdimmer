@@ -13,6 +13,7 @@ uses
   Dialogs,
   Controls,
   Tokentools,
+  DimmerEngine in 'DimmerEngine.pas',
   PCDIMMER in 'pcdimmer.pas' {MainForm},
   splashscreen in 'splashscreen.pas' {splash},
   Action in 'Action.pas' {ActionDlg},

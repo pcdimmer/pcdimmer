@@ -556,6 +556,7 @@ begin
 	    end;
 	  end;
 	  LReg.CloseKey;
+	  LReg.Free;
 	end;
   mainform.SaveWindowPositions('geraetesteuerung');
 end;
@@ -687,6 +688,7 @@ end;
 procedure Tgeraetesteuerung.NewFile;
 begin
   setlength(mainform.Devices,0);
+  mainform.InvalidateDeviceMap;
   setlength(mainform.DeviceSelected,0);
   setlength(mainform.DeviceGroups,0);
 
@@ -982,6 +984,7 @@ begin
      	  Filestream.ReadBuffer(mainform.Devices[i].KanalMinValue[j],sizeof(mainform.Devices[i].KanalMinValue[j]));
      	  Filestream.ReadBuffer(mainform.Devices[i].KanalMaxValue[j],sizeof(mainform.Devices[i].KanalMaxValue[j]));
      	  Filestream.ReadBuffer(mainform.Devices[i].kanaltyp[j],sizeof(mainform.Devices[i].kanaltyp[j]));
+     	  mainform.InvalidateDeviceMap;
      	  Filestream.ReadBuffer(mainform.Devices[i].kanalname[j],sizeof(mainform.Devices[i].kanalname[j]));
      	  Filestream.ReadBuffer(mainform.Devices[i].kanalfade[j],sizeof(mainform.Devices[i].kanalfade[j]));
      	  Filestream.ReadBuffer(mainform.Devices[i].kanaldimmcurve[j],sizeof(mainform.Devices[i].kanaldimmcurve[j]));
@@ -1487,6 +1490,7 @@ begin
           mainform.Devices[length(mainform.Devices)-1].KanalMinValue[i]:=deviceprototyp[devposition].KanalMinValue[i];
           mainform.Devices[length(mainform.Devices)-1].KanalMaxValue[i]:=deviceprototyp[devposition].KanalMaxValue[i];
           mainform.Devices[length(mainform.Devices)-1].kanaltyp[i]:=deviceprototyp[devposition].kanaltyp[i];
+          mainform.InvalidateDeviceMap;
           mainform.Devices[length(mainform.Devices)-1].kanalname[i]:=deviceprototyp[devposition].kanalname[i];
           mainform.Devices[length(mainform.Devices)-1].kanalfade[i]:=deviceprototyp[devposition].kanalfade[i];
 
@@ -1673,6 +1677,7 @@ begin
   for l:=0 to length(IDsfordelete)-1 do
   begin
     devposition:=geraetesteuerung.GetDevicePositionInDeviceArray(@IDsfordelete[l]);
+    if devposition<0 then continue;
 
     if mainform.Devices[devposition].MatrixDeviceLevel>0 then
     begin
@@ -1717,17 +1722,9 @@ begin
 
   for l:=0 to length(IDsfordelete)-1 do
   begin
-    devicefordelete:=0;
+    devicefordelete:=GetDevicePositionInDeviceArray(@IDsfordelete[l]);
+    if devicefordelete<0 then continue; // Gerät nicht vorhanden -> auf keinen Fall ersatzweise das erste Gerät löschen
     deviceinuse:=FindDeviceConnections(IDsfordelete[l],askforremovingform.Treeview1);
-
-    for k:=0 to length(mainform.Devices)-1 do
-    begin
-      if IsEqualGUID(mainform.devices[k].ID,IDsfordelete[l]) then
-      begin
-        devicefordelete:=k;
-        break;
-      end;
-    end;
 
     askforremovingform.Label4.Caption:=_('Gerätename:');
     askforremovingform.devicenamelabel.Caption:=mainform.devices[devicefordelete].Name;
@@ -1753,32 +1750,33 @@ begin
         // Checken, ob an alten Kanälen noch Geräte adressiert sind
         channelstillinuse:=false;
         for j:=0 to length(mainform.devices)-1 do
+        if j<>devicefordelete then
         begin // Geräte durchlaufen
-          for k:=0 to mainform.devices[j].MaxChan-1 do
-          begin // Gerätekanäle durchlaufen
-            if (mainform.devices[j].Startaddress+k)=(mainform.devices[devicefordelete].Startaddress+i) then
-            begin
-              channelstillinuse:=true;
-              break;
-            end;
-          end;
-
-          // Kanal wird von keinem Gerät mehr genutzt
-          if not channelstillinuse then
+          if (mainform.devices[devicefordelete].Startaddress+i>=mainform.devices[j].Startaddress) and
+            (mainform.devices[devicefordelete].Startaddress+i<mainform.devices[j].Startaddress+mainform.devices[j].MaxChan) then
           begin
-            mainform.channel_dimmcurve[mainform.devices[devicefordelete].Startaddress+i]:=0;
-            mainform.channel_absolutedimmcurve[mainform.devices[devicefordelete].Startaddress+i]:=0;
+            channelstillinuse:=true;
+            break;
           end;
+        end;
+
+        // Kanal wird von keinem Gerät mehr genutzt
+        if (not channelstillinuse) and (mainform.devices[devicefordelete].Startaddress+i<=chan) then
+        begin
+          mainform.channel_dimmcurve[mainform.devices[devicefordelete].Startaddress+i]:=0;
+          mainform.channel_absolutedimmcurve[mainform.devices[devicefordelete].Startaddress+i]:=0;
         end;
       end;
 
       for k:=devicefordelete to length(mainform.devices)-2 do
       begin
         CopyDevice(k+1, k);
+        mainform.DeviceSelected[k]:=mainform.DeviceSelected[k+1];
       end;
 
       // Letzte Position löschen
       setlength(mainform.Devices,length(mainform.Devices)-1);
+      mainform.InvalidateDeviceMap;
       setlength(mainform.DeviceSelected,length(mainform.DeviceSelected)-1);
     end;
   end;
@@ -2323,6 +2321,7 @@ begin
           mainform.Devices[GetDevicePositionInDeviceArray(@Data^.ID)].KanalMinValue[i]:=deviceprototyp[adddevice.GetDevicePositionInDeviceArray(@adddevice.SelectedPrototype)].KanalMinValue[i];
           mainform.Devices[GetDevicePositionInDeviceArray(@Data^.ID)].KanalMaxValue[i]:=deviceprototyp[adddevice.GetDevicePositionInDeviceArray(@adddevice.SelectedPrototype)].KanalMaxValue[i];
           mainform.Devices[GetDevicePositionInDeviceArray(@Data^.ID)].kanaltyp[i]:=deviceprototyp[adddevice.GetDevicePositionInDeviceArray(@adddevice.SelectedPrototype)].kanaltyp[i];
+          mainform.InvalidateDeviceMap;
           mainform.Devices[GetDevicePositionInDeviceArray(@Data^.ID)].kanalname[i]:=deviceprototyp[adddevice.GetDevicePositionInDeviceArray(@adddevice.SelectedPrototype)].kanalname[i];
           mainform.Devices[GetDevicePositionInDeviceArray(@Data^.ID)].kanalfade[i]:=deviceprototyp[adddevice.GetDevicePositionInDeviceArray(@adddevice.SelectedPrototype)].kanalfade[i];
         end;
@@ -2414,20 +2413,51 @@ begin
 end;
 
 function Tgeraetesteuerung.GetDevicePositionInDeviceArray(ID: PGUID):Integer;
+type
+  PGUIDInts = ^TGUIDInts;
+  TGUIDInts = array[0..3] of integer;
 var
   i:integer;
+  A,B:PGUIDInts;
 begin
+  // Diese Funktion wird sehr häufig aufgerufen (je Gerät und Kanal bei jeder Wertänderung und beim Zeichnen). Daher wird
+  // hier direkt verglichen, statt für jedes Gerät die Funktion IsEqualGUID aus der ole32.dll aufzurufen.
   Result:=-1;
-  if length(mainform.devices)=0 then exit;
+  A:=PGUIDInts(ID);
 
   for i:=0 to length(mainform.devices)-1 do
   begin
-    if IsEqualGUID(ID^, mainform.devices[i].ID) then
+    B:=@mainform.devices[i].ID;
+    if (A^[0]=B^[0]) and (A^[1]=B^[1]) and (A^[2]=B^[2]) and (A^[3]=B^[3]) then
     begin
       Result:=i;
       break;
     end;
   end;
+end;
+
+// Vergleicht zwei Kanaltypen ohne Berücksichtigung der Groß-/Kleinschreibung (wie lowercase(A)=lowercase(B), jedoch ohne
+// für jeden Vergleich temporäre Strings anzulegen)
+function IsSameChannelType(const A, B: ShortString): boolean;
+var
+  i:integer;
+  c1,c2:char;
+begin
+  Result:=false;
+  if length(A)<>length(B) then exit;
+
+  for i:=1 to length(A) do
+  begin
+    c1:=A[i];
+    c2:=B[i];
+    if c1<>c2 then
+    begin
+      if c1 in ['A'..'Z'] then inc(c1,32);
+      if c2 in ['A'..'Z'] then inc(c2,32);
+      if c1<>c2 then exit;
+    end;
+  end;
+  Result:=true;
 end;
 
 function Tgeraetesteuerung.GetGroupPositionInGroupArray(ID: TGUID):Integer;
@@ -2502,6 +2532,7 @@ procedure Tgeraetesteuerung.set_channel(DeviceID: TGUID; channel:String; startva
 var
   k,endvalue_new:integer;
   aktuellesgeraet:integer;
+  channeltype:ShortString;
 begin
   if fadetime<-1 then
     fadetime:=Random(abs(fadetime));
@@ -2532,9 +2563,10 @@ begin
     mainform.Devices[aktuellesgeraet].TiltEndvalue:=endvalue;
   end;
 
+  channeltype:=channel;
   for k:=0 to mainform.Devices[aktuellesgeraet].MaxChan-1 do
   begin
-    if lowercase(mainform.Devices[aktuellesgeraet].kanaltyp[k])=lowercase(channel) then
+    if IsSameChannelType(mainform.Devices[aktuellesgeraet].kanaltyp[k], channeltype) then
     begin
       if (endvalue_new>mainform.Devices[aktuellesgeraet].KanalMaxValue[k]) then
         endvalue_new:=mainform.Devices[aktuellesgeraet].KanalMaxValue[k];
@@ -2722,6 +2754,7 @@ function Tgeraetesteuerung.get_channel(DeviceID: TGUID; channel:string):integer;
 var
   k:integer;
   actualdevice:integer;
+  channeltype:ShortString;
 begin
   Result:=0; // -1 macht hier Probleme, da vielfach bei PanTilt auch der Wert von PanFine/TiltFine geholt wird.
               // ist nun kein PanFine/TiltFine vorhanden, wird -1 auf get_channel(PanFine) zurückgegeben und dann
@@ -2729,10 +2762,12 @@ begin
               // funktioniert dann nicht, da bei 8-Bit-Geräten der Cursor einfach aufgrund des -1 wegwandert
   actualdevice:=GetDevicePositionInDeviceArray(@DeviceID);
 
+  channeltype:=channel;
+
   if (actualdevice>=0) and (actualdevice<length(mainform.Devices)) then
   for k:=0 to mainform.Devices[actualdevice].MaxChan-1 do
   begin
-    if lowercase(mainform.Devices[actualdevice].kanaltyp[k])=lowercase(channel) then
+    if IsSameChannelType(mainform.Devices[actualdevice].kanaltyp[k], channeltype) then
     begin
       Result:=maxres-mainform.data.ch[mainform.Devices[actualdevice].Startaddress+k];
       break;
@@ -3449,6 +3484,7 @@ begin
         if IsEqualGUID(mainform.devices[i].ID,IDs[j]) then
         begin
           mainform.devices[i].Startaddress:=Adressen[j];
+          mainform.InvalidateDeviceMap;
           break;
         end;
       end;
@@ -3761,6 +3797,7 @@ begin
             mainform.devices[i].KanalMinValue[k]:=DevicePrototyp[j].KanalMinValue[k];
             mainform.devices[i].KanalMaxValue[k]:=DevicePrototyp[j].KanalMaxValue[k];
             mainform.devices[i].kanaltyp[k]:=DevicePrototyp[j].kanaltyp[k];
+            mainform.InvalidateDeviceMap;
             mainform.devices[i].kanalname[k]:=DevicePrototyp[j].kanalname[k];
             mainform.devices[i].kanalfade[k]:=DevicePrototyp[j].kanalfade[k];
           end;
@@ -4022,11 +4059,12 @@ var
 begin
   if not mainform.UserAccessGranted(1) then exit;
 
-  if VST.SelectedCount=0 then exit;
+  if (VST.SelectedCount=0) or (VST.FocusedNode=nil) then exit;
 
   Data:=VST.GetNodeData(VST.FocusedNode);
 
   ActualPosition:=GetDevicePositionInDeviceArray(@Data^.ID);
+  if ActualPosition<1 then exit; // kein Gerät oder bereits ganz oben
   setlength(mainform.devices,length(mainform.devices)+1);
 
   // Obere Position ans Ende kopieren
@@ -4037,6 +4075,7 @@ begin
   CopyDevice(length(mainform.devices)-1,ActualPosition);
 
   setlength(mainform.devices,length(mainform.devices)-1);
+  mainform.InvalidateDeviceMap;
   position:=Data^.ID;
   SendNamesBtnClick(nil);
   RefreshTreeNew;
@@ -4050,11 +4089,12 @@ var
 begin
   if not mainform.UserAccessGranted(1) then exit;
 
-  if VST.SelectedCount=0 then exit;
+  if (VST.SelectedCount=0) or (VST.FocusedNode=nil) then exit;
 
   Data:=VST.GetNodeData(VST.FocusedNode);
 
   ActualPosition:=GetDevicePositionInDeviceArray(@Data^.ID);
+  if (ActualPosition<0) or (ActualPosition>=length(mainform.devices)-1) then exit; // kein Gerät oder bereits ganz unten
   setlength(mainform.devices,length(mainform.devices)+1);
 
   // Untere Position ans Ende kopieren
@@ -4065,6 +4105,7 @@ begin
   CopyDevice(length(mainform.devices)-1,ActualPosition);
 
   setlength(mainform.devices,length(mainform.devices)-1);
+  mainform.InvalidateDeviceMap;
   position:=Data^.ID;
   SendNamesBtnClick(nil);
   RefreshTreeNew;
@@ -4116,6 +4157,7 @@ begin
     mainform.devices[Destination].KanalMinValue[i]:=mainform.devices[Source].KanalMinValue[i];
     mainform.devices[Destination].KanalMaxValue[i]:=mainform.devices[Source].KanalMaxValue[i];
     mainform.devices[Destination].kanaltyp[i]:=mainform.devices[Source].kanaltyp[i];
+    mainform.InvalidateDeviceMap;
     mainform.devices[Destination].kanalname[i]:=mainform.devices[Source].kanalname[i];
     mainform.devices[Destination].kanalfade[i]:=mainform.devices[Source].kanalfade[i];
     mainform.devices[Destination].kanaldimmcurve[i]:=mainform.devices[Source].kanaldimmcurve[i];
@@ -4533,9 +4575,10 @@ var
   i,position:integer;
 begin
   position:=0;
+  Bildadresse:=ExtractFileName(Bildadresse);
   for i:=0 to mainform.devicepictures32.Items.Count-1 do
   begin
-    if (LowerCase(mainform.devicepictures32.Items.Items[i].Name)=LowerCase(ExtractFileName(Bildadresse))) then
+    if CompareText(mainform.devicepictures32.Items.Items[i].Name, Bildadresse)=0 then
     begin
       position:=i;
       break;
@@ -7936,6 +7979,8 @@ begin
     result:=255
   else if value<=mainform.devices[DevPosition].StrobeOffValue then
     result:=0
+  else if mainform.devices[DevPosition].StrobeMaxValue=mainform.devices[DevPosition].StrobeMinValue then
+    result:=255 // Division durch Null verhindern
   else
     result:=round(((value-mainform.devices[DevPosition].StrobeMinValue)/(mainform.devices[DevPosition].StrobeMaxValue-mainform.devices[DevPosition].StrobeMinValue))*255);
 end;
@@ -8311,6 +8356,7 @@ begin
 
   oldstartaddress:=mainform.devices[position].Startaddress;
   mainform.devices[position].Startaddress:=NewStartaddress;
+  mainform.InvalidateDeviceMap;
 
   for i:=0 to mainform.devices[position].MaxChan-1 do
   begin

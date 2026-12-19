@@ -94,6 +94,7 @@ begin
     end;
   end;
   LReg.CloseKey;
+  LReg.Free;
 
   label4.Caption:=_('Wird ermittelt...');
   label4.Font.Color:=clBlack;

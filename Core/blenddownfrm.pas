@@ -20,6 +20,8 @@ type
     { Public-Deklarationen }
     endalphablendvalue:integer;
     screenfaded:boolean;
+  protected
+    procedure CreateParams(var Params:TCreateParams); override;
   end;
 
 var
@@ -29,12 +31,28 @@ implementation
 
 {$R *.dfm}
 
-procedure Tblenddown.blendfadeinTimer(Sender: TObject);
+procedure Tblenddown.CreateParams(var Params:TCreateParams);
 begin
-  // Bildschirm schwarz färben
-  blenddown.AlphaBlendValue:=blenddown.AlphaBlendValue+10;
+  inherited CreateParams(Params);
 
-  if blenddown.AlphaBlendValue>=endalphablendvalue then
+  // Das Fenster liegt bildschirmfüllend über allen anderen Fenstern. Der Stil für die Mausdurchlässigkeit muss
+  // deshalb bei JEDER (Neu-)Erzeugung des Fensterhandles gesetzt werden (nicht nur in FormShow). Ansonsten fängt
+  // das Fenster nach einem RecreateWnd sämtliche Mausklicks ab, während die Tastatur weiter funktioniert.
+  Params.ExStyle:=Params.ExStyle or WS_EX_TRANSPARENT or WS_EX_LAYERED;
+end;
+
+procedure Tblenddown.blendfadeinTimer(Sender: TObject);
+var
+  NewValue:integer;
+begin
+  // Bildschirm schwarz färben (AlphaBlendValue ist ein Byte -> Überlauf verhindern)
+  NewValue:=blenddown.AlphaBlendValue+10;
+  if NewValue>endalphablendvalue then NewValue:=endalphablendvalue;
+  if NewValue<0 then NewValue:=0;
+  if NewValue>255 then NewValue:=255;
+  blenddown.AlphaBlendValue:=NewValue;
+
+  if NewValue>=endalphablendvalue then
   begin
     blendfadein.Enabled:=false;
     screenfaded:=true;
@@ -44,7 +62,10 @@ end;
 procedure Tblenddown.blendfadeoutTimer(Sender: TObject);
 begin
   // Bildschirm wieder erhellen
-  blenddown.AlphaBlendValue:=blenddown.AlphaBlendValue-20;
+  if blenddown.AlphaBlendValue>20 then
+    blenddown.AlphaBlendValue:=blenddown.AlphaBlendValue-20
+  else
+    blenddown.AlphaBlendValue:=0;
 
   if blenddown.AlphaBlendValue<=20 then
   begin

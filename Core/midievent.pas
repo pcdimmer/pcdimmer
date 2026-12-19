@@ -986,6 +986,7 @@ begin
       end;
     end;
   end;
+  LReg.Free;
 end;
 
 procedure Tmidieventfrm.midioutdevicelistChange(Sender: TObject);
@@ -1047,6 +1048,7 @@ begin
       end;
     end;
   end;
+  LReg.Free;
 
   Label12.enabled:=UseControl7.Checked;
   MidiChannelControlBox.enabled:=UseControl7.Checked;
@@ -1077,6 +1079,7 @@ begin
       end;
     end;
   end;
+  LReg.Free;
 end;
 
 procedure Tmidieventfrm.Timer1Timer(Sender: TObject);
@@ -1138,6 +1141,7 @@ begin
       end;
     end;
   end;
+  LReg.Free;
 end;
 
 procedure Tmidieventfrm.MIDIGridKeyUp(Sender: TObject; var Key: Word;

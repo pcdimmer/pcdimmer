@@ -298,7 +298,12 @@ begin
 //  if szenenverwaltungform.showmodal=mrOK then
   if szenenverwaltung_formarray[length(szenenverwaltung_formarray)-1].ShowModal=mrOK then
   begin
-    if szenenverwaltung_formarray[length(szenenverwaltung_formarray)-1].VST.SelectedCount=0 then exit;
+    if szenenverwaltung_formarray[length(szenenverwaltung_formarray)-1].VST.SelectedCount=0 then
+    begin
+      szenenverwaltung_formarray[length(szenenverwaltung_formarray)-1].Free;
+      setlength(szenenverwaltung_formarray,length(szenenverwaltung_formarray)-1);
+      exit;
+    end;
     SzenenData:=szenenverwaltung_formarray[length(szenenverwaltung_formarray)-1].VST.GetNodeData(szenenverwaltung_formarray[length(szenenverwaltung_formarray)-1].VST.GetFirstSelected(false));
 
     szenenname:=mainform.GetSceneInfo2(SzenenData^.ID,'name');

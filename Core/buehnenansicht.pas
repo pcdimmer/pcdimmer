@@ -36,6 +36,14 @@ type
     ShutterOpenOrClose:byte;
   end;
 
+  // Zwischenspeicher für skalierte/gedrehte Gerätebilder
+  TStageIcon = record
+    Filename:string;
+    Size:integer;
+    Angle:integer;
+    Png:TPNGObject;
+  end;
+
   Tgrafischebuehnenansicht = class(TForm)
     Stage: TImage;
     Button5: TButton;
@@ -229,11 +237,14 @@ type
     oldvalues:array[1..8192] of byte;
     SelectedIcons:array of TSelectedIcons;
     pngobject:TPNGObject;
+    IconCache: array of TStageIcon;
+    IconCacheListCount:integer;
     procedure DrawGrafischeBuehnenansichtDevices(_Buffer:TCanvas);
     procedure DrawGrafischeBuehnenansicht(_Buffer:TCanvas);
     procedure GetSelectedIcons(X,Y:integer);
     procedure ArrangeIcons(X1, Y1, X2, Y2:Integer);
     procedure SortSelectedIcons(Low, High:Integer);
+    procedure DrawIcon(_Buffer:TCanvas; const DestRect:TRect; const Filename:string; IconSize, Angle:integer);
     procedure SmoothResize(apng:tpngobject; NuWidth,NuHeight:integer);
   public
     { Public-Deklarationen }
@@ -266,6 +277,7 @@ type
     function ClickOnBuehnenansichtProgress(X,Y:integer):integer;
     function ClickOnBuehnenansichtColor(X,Y:integer):integer;
     procedure SaveStageviewToFile(Filetype: string);
+    procedure ClearIconCache;
   end;
 
 var
@@ -555,6 +567,8 @@ begin
   MouseOnProgress:=-1;
   MouseOnBuehnenansichtProgress:=-1;
   MouseOnBuehnenansichtColor:=-1;
+  MouseOnBuehnenansichtNumber:=-1;
+  MouseOnBuehnenansichtLabel:=-1;
   LastDevice:=-1;
   LastBuehnenansichtDevice:=-1;
 
@@ -703,6 +717,7 @@ begin
 	    end;
 	  end;
 	  LReg.CloseKey;
+	  LReg.Free;
 	end;
 
   mainform.buehnenansichtsetup.Buehnenansicht_width:=grafischebuehnenansicht.Width;
@@ -855,6 +870,7 @@ begin
     end;
   end;
   LReg.CloseKey;
+  LReg.Free;
 
   grafischebuehnenansicht.Width:=mainform.buehnenansichtsetup.Buehnenansicht_width;
   grafischebuehnenansicht.Height:=mainform.buehnenansichtsetup.Buehnenansicht_height;
@@ -1589,6 +1605,7 @@ var
 	letzteposition:integer;
 begin
   letzteposition:=length(mainform.buehnenansichtdevices)-1;
+  if (i<0) or (i>letzteposition) then exit;
 
   if (i<>letzteposition) then
   begin
@@ -2025,8 +2042,21 @@ var
   dobreak:boolean;
   X,Y:integer;
   Shift:TShiftState;
+  OldMouseOnDeviceID:TGUID;
 begin
   RefreshTimer.Interval:=mainform.Rfr_Buehnenansicht;
+
+  // Geräte können seit dem letzten Mausklick gelöscht worden sein
+  if (MouseOnDevice>=length(mainform.devices)) or ((MouseOnDevice>-1) and ((MouseOnDeviceCopy<0) or (MouseOnDeviceCopy>=length(mainform.devices[MouseOnDevice].left)))) then
+    MouseOnDevice:=-1;
+  if (MouseOnProgress>=length(mainform.devices)) or ((MouseOnProgress>-1) and ((MouseOnDeviceCopy<0) or (MouseOnDeviceCopy>=length(mainform.devices[MouseOnProgress].left)))) then
+    MouseOnProgress:=-1;
+  if MouseOnDeviceHover>=length(mainform.devices) then
+    MouseOnDeviceHover:=-1;
+  if MouseOnBuehnenansichtDevice>=length(mainform.buehnenansichtdevices) then
+    MouseOnBuehnenansichtDevice:=-1;
+  if MouseOnBuehnenansichtProgress>=length(mainform.buehnenansichtdevices) then
+    MouseOnBuehnenansichtProgress:=-1;
 
 //////////////
   if HandleMouseMove then
@@ -2036,9 +2066,13 @@ begin
     Shift:=CurrentMouseMoveShiftState;
 
     HandleMouseMove:=false;
-    dorefresh:=(Shift=[ssLeft]) or (Shift=[ssLeft, ssAlt]);
+    // Nur neu zeichnen, wenn eine Maustaste gedrückt ist. Beim reinen Überfahren wird weiter unten geprüft, ob sich das
+    // Gerät unter der Maus geändert hat.
+    if (ssLeft in Shift) or (ssRight in Shift) or (ssMiddle in Shift) then
+      dorefresh:=true;
 
     /////////// DeviceHoverEffect
+    OldMouseOnDeviceID:=MouseOnDeviceID;
     MouseOnDeviceID:=StringToGUID('{00000000-0000-0000-0000-000000000000}');
     dobreak:=false;
     for i:=0 to length(mainform.devices)-1 do
@@ -2069,10 +2103,12 @@ begin
       MouseOnDeviceID:=StringToGUID('{00000000-0000-0000-0000-000000000000}');
       MouseOnDeviceHover:=-1;
     end;
-
+    if not IsEqualGUID(OldMouseOnDeviceID, MouseOnDeviceID) then
+      dorefresh:=true;
 
   /////////// DeviceHighlight
-    if CheckBox6.Checked then
+    // Nur bei einem Wechsel des Gerätes Werte senden und nicht bei jeder einzelnen Mausbewegung
+    if CheckBox6.Checked and (not IsEqualGUID(LastMouseOverHighlightDevice.ID, MouseOnDeviceID)) then
     begin
       // Altes Gerät zurücksetzen
       geraetesteuerung.set_color(LastMouseOverHighlightDevice.ID, LastMouseOverHighlightDevice.R, LastMouseOverHighlightDevice.G, LastMouseOverHighlightDevice.B, 150, 0);
@@ -2108,7 +2144,7 @@ begin
 
     if MouseOnDevice>-1 then
     begin
-      if CheckBox3.Checked then exit;
+      if CheckBox3.Checked then Shift:=[]; // Icons verriegelt -> nicht verschieben, aber weiterhin aktualisieren
 
       if mainform.devices[MouseOnDevice].hasDimmer then
       begin
@@ -2133,7 +2169,7 @@ begin
 
           for m:=0 to length(mainform.Devices)-1 do
           begin
-            if (mainform.Devices[m].MatrixDeviceLevel=2) and (IsEqualGUID(mainform.Devices[m].MatrixMainDeviceID, mainform.devices[MouseOnDevice].ID)) then
+            if (mainform.Devices[m].MatrixDeviceLevel=2) and (MouseOnDeviceCopy<length(mainform.Devices[m].left)) and (MouseOnDeviceCopy<length(mainform.Devices[m].top)) and (IsEqualGUID(mainform.Devices[m].MatrixMainDeviceID, mainform.devices[MouseOnDevice].ID)) then
             begin
               mainform.Devices[m].left[MouseOnDeviceCopy]:=X-round(mainform.Devices[m].picturesize/2)+mainform.Devices[m].picturesize*mainform.Devices[m].MatrixXPosition;
               mainform.Devices[m].top[MouseOnDeviceCopy]:=Y-round(mainform.Devices[m].picturesize/2)+mainform.Devices[m].picturesize*mainform.Devices[m].MatrixYPosition;
@@ -2184,7 +2220,7 @@ begin
       end;
     end else if MouseOnBuehnenansichtDevice>-1 then
     begin
-      if CheckBox3.Checked then exit;
+      if CheckBox3.Checked then Shift:=[]; // Icons verriegelt -> nicht verschieben, aber weiterhin aktualisieren
 
       Paintbox1.Hint:=_('Kanalicon, Kanal: ')+inttostr(mainform.Buehnenansichtdevices[MouseOnBuehnenansichtDevice].channel)+' ('+inttostr(mainform.channel_value[mainform.Buehnenansichtdevices[MouseOnBuehnenansichtDevice].channel])+')';
 
@@ -2336,22 +2372,14 @@ begin
         end;
       end;
     end;
-    dorefresh:=true;
   end;
 //////////////
 
-  if not dorefresh then
+  if not CompareMem(@oldvalues, @mainform.channel_value, sizeof(oldvalues)) then
   begin
-    for i:=1 to mainform.lastchan do
-    begin
-      if (oldvalues[i]<>(mainform.channel_value[i])) then
-      begin
-        dorefresh:=true;
-        break;
-      end;
-    end;
+    dorefresh:=true;
+    Move(mainform.channel_value, oldvalues, sizeof(oldvalues));
   end;
-  Move(mainform.channel_value, oldvalues, sizeof(mainform.channel_value));
 
   // von Zeit zu Zeit aktualisieren
   if Counter>=trunc(mainform.Rfr_Buehnenansicht/10) then
@@ -2400,7 +2428,7 @@ begin
     end else
     begin
       if ((Puffer1.Height<>Paintbox1.Height) or (Puffer2.Height<>Paintbox1.Height)) and
-        ((Puffer1.Height>mainform.Paintbox1.Width) and (Puffer2.Height>mainform.Paintbox1.Width)) then
+        ((Puffer1.Height>mainform.Paintbox1.Height) and (Puffer2.Height>mainform.Paintbox1.Height)) then
       begin
         Puffer1.Height:=Paintbox1.Height;
         Puffer2.Height:=Paintbox1.Height;
@@ -2732,6 +2760,9 @@ begin
     end;
   end;
 
+  if position=-1 then
+    MouseOnDeviceCopy:=-1;
+
   MouseOnDevice:=position;
   MouseOnDeviceHover:=position;
   if (MouseOnDevice>-1) and (MouseOnDevice<length(mainform.devices)) then
@@ -2814,6 +2845,8 @@ begin
     end;
   end;
 
+  if position=-1 then
+    MouseOnDeviceCopy:=-1;
   MouseOnDevice:=-1;
   MouseOnDeviceHover:=-1;
   MouseOnDeviceID:=StringToGUID('{00000000-0000-0000-0000-000000000000}');
@@ -2945,6 +2978,8 @@ begin
     end;
   end;
 
+  if position=-1 then
+    MouseOnDeviceCopy:=-1;
   MouseOnDevice:=-1;
   MouseOnDeviceHover:=-1;
   MouseOnDeviceID:=StringToGUID('{00000000-0000-0000-0000-000000000000}');
@@ -3100,35 +3135,7 @@ begin
       rect.right:=mainform.devices[i].left[j]+mainform.devices[i].picturesize;
       rect.Bottom:=mainform.devices[i].top[j]+mainform.devices[i].picturesize;
 
-      case mainform.devices[i].picturesize of
-        0..48: // 32px
-        begin
-          pngobject.Assign(mainform.devicepictures32.Items.Items[geraetesteuerung.GetImageIndex(mainform.devices[i].bildadresse)].PngImage);
-        end;
-        49..80: // 64px
-        begin
-          pngobject.Assign(mainform.devicepictures64.Items.Items[geraetesteuerung.GetImageIndex(mainform.devices[i].bildadresse)].PngImage);
-        end;
-        81..111: // 96px
-        begin
-          pngobject.Assign(mainform.devicepictures96.Items.Items[geraetesteuerung.GetImageIndex(mainform.devices[i].bildadresse)].PngImage);
-        end;
-        112..255: // 128px
-        begin
-          pngobject.Assign(mainform.devicepictures128.Items.Items[geraetesteuerung.GetImageIndex(mainform.devices[i].bildadresse)].PngImage);
-        end;
-      end;
-      if not ProcessorFriendlyRedraw then
-      begin
-        if not ((mainform.devices[i].picturesize=32) or
-          (mainform.devices[i].picturesize=64) or
-          (mainform.devices[i].picturesize=96) or
-          (mainform.devices[i].picturesize=128)) then
-          SmoothResize(pngobject, mainform.devices[i].picturesize, mainform.devices[i].picturesize);
-        if mainform.devices[i].pictureangle>0 then
-          SmoothRotate(pngobject, mainform.devices[i].pictureangle);
-      end;
-      pngobject.Draw(_Buffer, rect);
+      DrawIcon(_Buffer, rect, mainform.devices[i].bildadresse, mainform.devices[i].picturesize, mainform.devices[i].pictureangle);
 
       // Gobos 1 darstellen
       if mainform.devices[i].hasGobo then
@@ -3203,35 +3210,7 @@ begin
     rect.right:=mainform.buehnenansichtdevices[i].left+mainform.buehnenansichtdevices[i].picturesize;
     rect.Bottom:=mainform.buehnenansichtdevices[i].top+mainform.buehnenansichtdevices[i].picturesize;
 
-    case mainform.buehnenansichtdevices[i].picturesize of
-      0..48:
-      begin
-        pngobject.Assign(mainform.devicepictures32.Items.Items[geraetesteuerung.GetImageIndex(mainform.buehnenansichtdevices[i].picture)].PngImage);
-      end;
-      49..80:
-      begin
-        pngobject.Assign(mainform.devicepictures64.Items.Items[geraetesteuerung.GetImageIndex(mainform.buehnenansichtdevices[i].picture)].PngImage);
-      end;
-      81..111:
-      begin
-        pngobject.Assign(mainform.devicepictures96.Items.Items[geraetesteuerung.GetImageIndex(mainform.buehnenansichtdevices[i].picture)].PngImage);
-      end;
-      112..255:
-      begin
-        pngobject.Assign(mainform.devicepictures128.Items.Items[geraetesteuerung.GetImageIndex(mainform.buehnenansichtdevices[i].picture)].PngImage);
-      end;
-    end;
-    if not ProcessorFriendlyRedraw then
-    begin
-      if not ((mainform.buehnenansichtdevices[i].picturesize=32) or
-        (mainform.buehnenansichtdevices[i].picturesize=64) or
-        (mainform.buehnenansichtdevices[i].picturesize=96) or
-        (mainform.buehnenansichtdevices[i].picturesize=128)) then
-        SmoothResize(pngobject, mainform.buehnenansichtdevices[i].picturesize, mainform.buehnenansichtdevices[i].picturesize);
-      if mainform.buehnenansichtdevices[i].pictureangle>0 then
-        SmoothRotate(pngobject, mainform.buehnenansichtdevices[i].pictureangle);
-    end;
-    pngobject.Draw(_Buffer, rect);
+    DrawIcon(_Buffer, rect, mainform.buehnenansichtdevices[i].picture, mainform.buehnenansichtdevices[i].picturesize, mainform.buehnenansichtdevices[i].pictureangle);
   end;
 end;
 
@@ -3909,14 +3888,14 @@ procedure Tgrafischebuehnenansicht.FormMouseWheelUp(Sender: TObject;
   Shift: TShiftState; MousePos: TPoint; var Handled: Boolean);
 begin
   if MouseOnDeviceHover>-1 then
-    geraetesteuerung.set_dimmer(MouseOnDeviceID, geraetesteuerung.get_dimmer(MouseOnDeviceID)+1, 0, 0);
+    geraetesteuerung.set_dimmer(MouseOnDeviceID, min(255, geraetesteuerung.get_dimmer(MouseOnDeviceID)+1), 0, 0);
 end;
 
 procedure Tgrafischebuehnenansicht.FormMouseWheelDown(Sender: TObject;
   Shift: TShiftState; MousePos: TPoint; var Handled: Boolean);
 begin
   if MouseOnDeviceHover>-1 then
-    geraetesteuerung.set_dimmer(MouseOnDeviceID, geraetesteuerung.get_dimmer(MouseOnDeviceID)-1, 0, 0);
+    geraetesteuerung.set_dimmer(MouseOnDeviceID, max(0, geraetesteuerung.get_dimmer(MouseOnDeviceID)-1), 0, 0);
 end;
 
 procedure Tgrafischebuehnenansicht.CheckBox6MouseUp(Sender: TObject;
@@ -3933,21 +3912,90 @@ begin
   image1.Width:=paintbox1.Width;
   image1.Height:=paintbox1.Height;
 
-  BitBlt(image1.Canvas.Handle, 0, 0, image1.width, image1.height, Puffer2.Canvas.Handle, 0, 0 , SRCCOPY);
+  try
+    BitBlt(image1.Canvas.Handle, 0, 0, image1.width, image1.height, Puffer2.Canvas.Handle, 0, 0 , SRCCOPY);
 
-  if Filetype='bmp' then
-    image1.Picture.SaveToFile(mainform.userdirectory+'stageview.bmp')
-  else if Filetype='png' then
-    mainform.SavePng(image1.Picture.Bitmap, mainform.userdirectory+'stageview.png')
-  else
-    mainform.SaveJpg(image1.Picture.Bitmap, mainform.userdirectory+'stageview.jpg');
-
-  image1.Free;
+    if Filetype='bmp' then
+      image1.Picture.SaveToFile(mainform.userdirectory+'stageview.bmp')
+    else if Filetype='png' then
+      mainform.SavePng(image1.Picture.Bitmap, mainform.userdirectory+'stageview.png')
+    else
+      mainform.SaveJpg(image1.Picture.Bitmap, mainform.userdirectory+'stageview.jpg');
+  finally
+    image1.Free;
+  end;
 end;
 
 procedure Tgrafischebuehnenansicht.FormDestroy(Sender: TObject);
 begin
-  pngobject.free;
+  RefreshTimer.Enabled:=false;
+  ClearIconCache;
+  FreeAndNil(pngobject);
+  FreeAndNil(Puffer1);
+  FreeAndNil(Puffer2);
+end;
+
+procedure Tgrafischebuehnenansicht.ClearIconCache;
+var
+  i:integer;
+begin
+  for i:=0 to length(IconCache)-1 do
+    IconCache[i].Png.Free;
+  setlength(IconCache,0);
+end;
+
+// Zeichnet ein Gerätebild. Skalierte und gedrehte Bilder werden zwischengespeichert, da die Berechnung sehr aufwändig
+// ist und beim Verschieben von Geräten ansonsten für jedes sichtbare Gerät bei jedem Bild neu durchgeführt würde.
+procedure Tgrafischebuehnenansicht.DrawIcon(_Buffer:TCanvas; const DestRect:TRect; const Filename:string; IconSize, Angle:integer);
+var
+  i,index:integer;
+  Pictures:TPngImageCollection;
+begin
+  if IconSize<=48 then
+    Pictures:=mainform.devicepictures32
+  else if IconSize<=80 then
+    Pictures:=mainform.devicepictures64
+  else if IconSize<=111 then
+    Pictures:=mainform.devicepictures96
+  else
+    Pictures:=mainform.devicepictures128;
+
+  // Wurden Bilder hinzugefügt oder entfernt, ist der Zwischenspeicher ungültig
+  if (IconCacheListCount<>mainform.devicepictures32.Items.Count) or (length(IconCache)>500) then
+  begin
+    ClearIconCache;
+    IconCacheListCount:=mainform.devicepictures32.Items.Count;
+  end;
+
+  for i:=0 to length(IconCache)-1 do
+  begin
+    if (IconCache[i].Size=IconSize) and (IconCache[i].Angle=Angle) and (IconCache[i].Filename=Filename) then
+    begin
+      IconCache[i].Png.Draw(_Buffer, DestRect);
+      exit;
+    end;
+  end;
+
+  index:=geraetesteuerung.GetImageIndex(Filename);
+  if (index<0) or (index>=Pictures.Items.Count) then exit;
+
+  // noch nicht im Zwischenspeicher -> Bild berechnen
+  pngobject.Assign(Pictures.Items.Items[index].PngImage);
+  // SmoothResize unterstützt nur RGB(A)-Bilder. Andere Bilder werden beim Zeichnen von Windows skaliert.
+  if (IconSize>0) and (pngobject.Header.ColorType in [COLOR_RGB, COLOR_RGBALPHA]) and
+    (not ((IconSize=32) or (IconSize=64) or (IconSize=96) or (IconSize=128))) then
+    SmoothResize(pngobject, IconSize, IconSize);
+  if Angle>0 then
+    SmoothRotate(pngobject, Angle);
+
+  setlength(IconCache, length(IconCache)+1);
+  IconCache[length(IconCache)-1].Filename:=Filename;
+  IconCache[length(IconCache)-1].Size:=IconSize;
+  IconCache[length(IconCache)-1].Angle:=Angle;
+  IconCache[length(IconCache)-1].Png:=TPNGObject.Create;
+  IconCache[length(IconCache)-1].Png.Assign(pngobject);
+
+  pngobject.Draw(_Buffer, DestRect);
 end;
 
 procedure Tgrafischebuehnenansicht.SmoothResize(apng:tpngobject; NuWidth,NuHeight:integer);

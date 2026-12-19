@@ -420,6 +420,7 @@ begin
   positionindevicearray:=-1;
 
   LockWindow(Handle);
+  try // bei einem Fehler in der DDF-Datei darf das Fenster nicht gesperrt bleiben
 
   DevicePrototypPosition:=0;
   deleteDDFwindow;
@@ -436,6 +437,8 @@ begin
     end;
 
     DeviceID:=mainform.devices[i].ID;
+
+    if DevicePrototypPosition>=length(geraetesteuerung.deviceprototyp) then break; // keine Gerätedateien vorhanden
 
     XML.Xml.LoadFromFile(mainform.pcdimmerdirectory+'\Devices\'+geraetesteuerung.deviceprototyp[DevicePrototypPosition].ddffilename);
     for j:=0 to XML.Xml.Root.Items.Count-1 do
@@ -827,9 +830,10 @@ begin
   Show;
   ScriptInterpreter.CallFunction('FormShow',nil,[]);
 
-  UnLockWindow(Handle);
-
-  loadDDFWindow:=false;
+  finally
+    UnLockWindow(Handle);
+    loadDDFWindow:=false;
+  end;
 
   if positionindevicearray>-1 then
     for i:=0 to mainform.devices[positionindevicearray].MaxChan-1 do

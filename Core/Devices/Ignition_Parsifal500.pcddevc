@@ -1,0 +1,538 @@
+<?xml version="1.0" encoding="ISO-8859-1"?>
+<device image="64 x 64\Giant.png">
+ <information id="PC_DIMMER">
+ <name>Parsifal 500</name>
+ <vendor>Ignition</vendor>
+ <author>Christian Nöding</author>
+ <description>400W LED MovingHead im 18-Kanal-Modus</description>
+ </information>
+ <channels>
+  <function channel="0" minvalue="0" maxvalue="255" name="Pan" fade="yes" type="pan"/>
+  <function channel="1" minvalue="0" maxvalue="255" name="PanFine" fade="yes" type="panfine"/>
+  <function channel="2" minvalue="0" maxvalue="255" name="Tilt" fade="yes" type="tilt"/>
+  <function channel="3" minvalue="0" maxvalue="255" name="TiltFine" fade="yes" type="tiltfine"/>
+  <function channel="4" minvalue="0" maxvalue="255" name="Speed" fade="no" type="speed"/>
+  <function channel="5" minvalue="0" maxvalue="255" name="Color" fade="no" type="color1"/>
+  <function channel="6" minvalue="0" maxvalue="255" name="Gobo1" fade="no" type="gobo1"/>
+  <function channel="7" minvalue="0" maxvalue="255" name="Gobo2" fade="no" type="gobo2"/>
+  <function channel="8" minvalue="0" maxvalue="255" name="Gobo2Rotation" fade="yes" type="gobo2rot"/>
+  <function channel="9" minvalue="0" maxvalue="255" name="Prisma" fade="no" type="prisma"/>
+  <function channel="10" minvalue="0" maxvalue="255" name="PrismaRotation" fade="yes" type="prismarot"/>
+  <function channel="11" minvalue="0" maxvalue="255" name="Frost" fade="no" type="frost"/>
+  <function channel="12" minvalue="0" maxvalue="255" name="Focus" fade="yes" type="focus"/>
+  <function channel="13" minvalue="0" maxvalue="255" name="FocusFine" fade="yes" type="special1"/>
+  <function channel="14" minvalue="0" maxvalue="255" name="Shutter" fade="yes" type="shutter"/>
+  <function channel="15" minvalue="0" maxvalue="255" name="Dimmer" fade="yes" type="dimmer"/>
+  <function channel="16" minvalue="0" maxvalue="255" name="DimmerFine" fade="yes" type="special2"/>
+  <function channel="17" minvalue="0" maxvalue="255" name="Reset" fade="no" type="special3"/>
+ </channels>
+ <amber UseAmberMixing="no" AmberMixingCompensateRG="no" AmberMixingCompensateBlue="no" AmberColorR="255"AmberColorG="191" />
+ <initvalues ch0="128" ch1="0" ch2="128" ch3="0" ch4="-1" ch5="-1" ch6="-1" ch7="-1" ch8="-1" ch9="-1" ch10="-1" ch11="-1" ch12="-1" ch13="-1" ch14="-1" ch15="-1" ch16="-1" ch17="0" />
+ <colors>
+  <color name="Weiß" value="0" valueend="7" r="255" g="255" b="255" />
+  <color name="Rot" value="8" valueend="15" r="255" g="0" b="0" />
+  <color name="Blau" value="16" valueend="23" r="0" g="0" b="255" />
+  <color name="Magenta" value="24" valueend="31" r="255" g="0" b="255" />
+  <color name="Gelb" value="32" valueend="39" r="255" g="255" b="0" />
+  <color name="Orange" value="40" valueend="47" r="255" g="128" b="0" />
+  <color name="Grün" value="48" valueend="55" r="0" g="255" b="0" />
+  <color name="Cyan" value="56" valueend="63" r="0" g="255" b="255" />
+ </colors>
+ <shutter OpenValue="0" CloseValue="16" ChannelName="shutter"/>
+ <strobe OffValue="0" MinValue="16" MaxValue="131" ChannelName="shutter"/>
+ <dimmer OffValue="0" MaxValue="255"/>
+ <fog OffValue="0" MaxValue="255"/>
+ <gobo1rot LeftMinValue="129" LeftMaxValue="255" OffValue="128" RightMinValue="129" RightMaxValue="255" ChannelName="gobo1rot"/>
+ <gobo2rot LeftMinValue="128" LeftMaxValue="189" OffValue="192" RightMinValue="194" RightMaxValue="255" ChannelName="gobo2rot"/>
+ <prismarot LeftMinValue="128" LeftMaxValue="189" OffValue="192" RightMinValue="194" RightMaxValue="255" ChannelName="prismarot"/>
+ <prisma SingleValue="0" TripleValue="255"/>
+ <iris OpenValue="127" CloseValue="0" MinValue="0" MaxValue="127"/>
+ <gobos>
+  <gobo name="Offen" value="0" valueend="7" filename="Open.png" />
+  <gobo name="Quad-Point" value="8" valueend="13" filename="4beam.png" />
+  <gobo name="Stern 1" value="14" valueend="19" filename="Star2.png" />
+  <gobo name="Splash 1" value="20" valueend="25" filename="Splat.png" />
+  <gobo name="Dreieck" value="26" valueend="31" filename="Triangle4.png" />
+  <gobo name="Splash 2" value="32" valueend="37" filename="Splash.png" />
+  <gobo name="Stern 2" value="38" valueend="43" filename="Wossit3.png" />
+  <gobo name="Spot" value="44" valueend="49" filename="Open6.png" />
+  <gobo name="Medium-Spot" value="50" valueend="55" filename="Open5.png" />
+  <gobo name="Large-Spot" value="56" valueend="63" filename="Open3.png" />
+ </gobos>
+ <gobos2>
+  <gobo2 name="Offen" value="0" valueend="7" filename="Open.png" />
+  <gobo2 name="Punkte" value="8" valueend="15" filename="Holes1.png" />
+  <gobo2 name="Spirale" value="16" valueend="23" filename="Fan5.png" />
+  <gobo2 name="Dreieck" value="24" valueend="31" filename="Triangle.png" />
+  <gobo2 name="Blume" value="32" valueend="39" filename="flower3.png" />
+  <gobo2 name="Ring" value="40" valueend="47" filename="R15020173.png" />
+  <gobo2 name="Dreipunkt" value="48" valueend="55" filename="3beam.png" />
+  <gobo2 name="Balken" value="56" valueend="63" filename="HBar.png" />
+ </gobos2>
+ <form width="491" height="375">
+  <deviceimage top="8" left="8" width="64" height="64"/>
+  <devicename top="24" left="80"/>
+  <deviceadress top="8" left="80"/>
+  <devicedipswitch top="40" left="80"/>
+  <position top="80" left="10" height="230" width="230" />
+  <colorbox top="140" left="250" height="22" width="110" />
+  <dropdown name="gobo1box" top="90" left="250" width="110" height="23" action="gobo1boxchange">
+   <item caption="Offen" value="0" valueend="-1" picture="Open.bmp" />
+   <item caption="Quad-Point" value="8" valueend="-1" picture="4beam.bmp" />
+   <item caption="Stern 1" value="14" valueend="-1" picture="Star2.bmp" />
+   <item caption="Splash 1" value="20" valueend="-1" picture="Splat.bmp" />
+   <item caption="Dreieck" value="26" valueend="-1" picture="Triangle4.bmp" />
+   <item caption="Splash 2" value="32" valueend="-1" picture="Splash.bmp" />
+   <item caption="Stern 2" value="38" valueend="-1" picture="Wossit3.bmp" />
+   <item caption="Spot" value="44" valueend="-1" picture="Open6.bmp" />
+   <item caption="Medium-Spot" value="50" valueend="-1" picture="Open5.bmp" />
+   <item caption="Large-Spot" value="56" valueend="-1" picture="Open3.bmp" />
+  </dropdown>
+  <dropdown name="gobo2box" top="90" left="370" width="110" height="23" action="gobo2boxchange">
+   <item caption="Offen" value="0" valueend="-1" picture="Open.bmp" />
+   <item caption="Punkte" value="8" valueend="-1" picture="Holes1.bmp" />
+   <item caption="Spirale" value="16" valueend="-1" picture="Fan5.bmp" />
+   <item caption="Dreieck" value="24" valueend="-1" picture="Triangle.bmp" />
+   <item caption="Blume" value="32" valueend="-1" picture="flower3.bmp" />
+   <item caption="Ring" value="40" valueend="-1" picture="R15020173.bmp" />
+   <item caption="Dreipunkt" value="48" valueend="-1" picture="3beam.bmp" />
+   <item caption="Balken" value="56" valueend="-1" picture="HBar.bmp" />
+  </dropdown>
+  <dropdown name="prismabox" top="240" left="250" width="110" height="21" action="prismasliderchange">
+   <item caption="Einfach" value="0" valueend="-1" picture="" />
+   <item caption="Dreifach" value="0" valueend="-1" picture="" />
+  </dropdown>
+  <dropdown name="shutterbox" top="340" left="250" width="110" height="21" action="shuttersliderchange">
+   <item caption="Offen" value="0" valueend="-1" picture="" />
+   <item caption="Strobo Langsam->Schnell" value="0" valueend="-1" picture="" />
+   <item caption="Pulse-Open Langsam->Schnell" value="0" valueend="-1" picture="" />
+   <item caption="Pulse-Clsoe Langsam->Schnell" value="0" valueend="-1" picture="" />
+   <item caption="Zufällig" value="0" valueend="-1" picture="" />
+  </dropdown>
+  <dropdown name="frostbox" top="40" left="250" width="110" height="21" action="frostboxchange">
+   <item caption="Spot" value="0" valueend="-1" picture="" />
+   <item caption="Beam" value="10" valueend="-1" picture="" />
+   <item caption="Wash" value="255" valueend="-1" picture="" />
+  </dropdown>
+  <slider name="speedslider" top="40" left="370" width="110" height="20" action="speedsliderchange" startvalue="0" endvalue="255" default="125"/>
+  <slider name="colorslider" top="190" left="250" width="110" height="20" action="colorsliderchange" startvalue="128" endvalue="189" default="128"/>
+  <slider name="focusslider" top="290" left="250" width="230" height="20" action="focussliderchange" startvalue="0" endvalue="255" default="125"/>
+  <slider name="dimmerslider" top="340" left="10" width="230" height="20" action="dimmersliderchange" startvalue="0" endvalue="255" default="0"/>
+  <slider name="gobo2rotslider" top="190" left="370" width="110" height="20" action="gobo2rotsliderchange" startvalue="128" endvalue="255" default="128"/>
+  <slider name="gobo2angleslider" top="140" left="370" width="110" height="20" action="gobo2anglesliderchange" startvalue="0" endvalue="127" default="0"/>
+  <slider name="prismaslider" top="240" left="370" width="110" height="20" action="prismasliderchange" startvalue="128" endvalue="255" default="190"/>
+  <slider name="shutterslider" top="340" left="370" width="110" height="20" action="shuttersliderchange" startvalue="0" endvalue="41" default="8"/>
+  <label name="Label1" top="270" left="250" width="32" height="13" caption="Fokus:"/>
+  <label name="Label2" top="320" left="10" width="46" height="13" caption="Helligkeit:"/>
+  <label name="Label3" top="70" left="250" width="53" height="13" caption="Goborad 1:"/>
+  <label name="Label4" top="70" left="370" width="53" height="13" caption="Goborad 2:"/>
+  <label name="Label5" top="120" left="250" width="39" height="13" caption="Farbrad:"/>
+  <label name="Label7" top="170" left="370" width="81" height="13" caption="Gobo 2 Rotation:"/>
+  <label name="Label8" top="120" left="370" width="74" height="13" caption="Gobo 2 Winkel:"/>
+  <label name="Label11" top="220" left="250" width="34" height="13" caption="Prisma:"/>
+  <label name="Label12" top="220" left="370" width="69" height="13" caption="Prismarotation:"/>
+  <label name="Label14" top="20" left="370" width="75" height="13" caption="Pan/Tilt-Speed:"/>
+  <label name="colorwheelangle" top="170" left="250" width="75" height="13" caption="Farbrad-Winkel:"/>
+  <label name="Label15_863" top="320" left="250" width="37" height="13" caption="Shutter:"/>
+  <label name="Label16_98" top="320" left="370" width="68" height="13" caption="Shutter-Regler"/>
+  <label name="Label17_500" top="20" left="250" width="58" height="13" caption="Spot-Mode:"/>
+  <button name="resetbtn" top="315" left="190" width="50" height="21" action="resetbtnclick" caption="Reset"/>
+ </form>
+ <code>
+  unit IgnitionParsifal500B;
+
+  interface
+
+  procedure InitDevice(Device: String);
+  procedure FormShow;
+  procedure FormRefresh(channel:Integer);
+  procedure FormClose;
+  procedure PositionXYChange(Top, Left: Integer);
+  procedure ColorBoxChange;
+  procedure dimmersliderchange;
+  procedure shuttersliderchange;
+  procedure frostboxchange;
+  procedure gobo1boxchange;
+  procedure gobo2boxchange;
+  procedure gobo2anglesliderchange;
+  procedure gobo2rotsliderchange;
+  procedure prismasliderchange;
+  procedure focussliderchange;
+  procedure resetbtnclick;
+  procedure colorsliderchange;
+  procedure speedsliderchange;
+
+  implementation
+
+  var
+    dontrefresh:boolean;
+
+  procedure InitDevice(Device: String);
+  begin
+    // diese Funktion wird für alle Geräte diesen Typs beim ersten Start des PC_DIMMERs ausgeführt.
+  end;
+  procedure FormShow;
+  begin
+    // diese Funktion wird bei jedem Laden der Form ausgeführt.
+  end;
+  procedure FormRefresh(channel:Integer);
+	var
+		wert:integer;
+		r,phi,temp:single;
+  begin
+		if not dontrefresh then
+    case channel of
+    	0..3:
+    	begin
+			if usemhcontrol.checked then
+			begin
+				// Moving-Head-Steuerung
+				temp:=get_channel('tilt')+(get_channel('tiltfine')/256);
+				case round(temp) of
+					0..127: r:=((127-temp)/127);
+					128..255: r:=((temp-128)/127);
+				end;
+				phi:=(get_channel('pan')+(get_channel('panfine')/256))/255*6.283185307179586476925286766559;	//(X/255)*PI
+				PositionXY.Left:=round(r*sin(phi)*(Fadenkreuz.Width/2)+(Fadenkreuz.Width/2)-(PositionXY.Width div 2));
+				PositionXY.Top:=round(r*cos(phi)*(Fadenkreuz.Height/2)+(Fadenkreuz.Height/2)-(PositionXY.Width div 2));
+			end else
+			begin
+				// Scanner-Steuerung
+				PositionXY.Left:=round(Fadenkreuz.Width * (get_channel('pan')+get_channel('panfine')/256)/255)-(PositionXY.Width div 2);
+				PositionXY.Top:=round(Fadenkreuz.Height * (get_channel('tilt')+get_channel('tiltfine')/256)/255)-(PositionXY.Height div 2);
+			end;
+    	end;
+    	4:
+    	begin
+			speedslider.position:=get_channel('speed');
+    	end;
+    	5:
+    	begin
+    		wert:=get_channel('color1');
+    		case wert of
+    			0..7: colorbox.itemindex:=0;
+    			8..15: colorbox.itemindex:=1;
+    			16..23: colorbox.itemindex:=2;
+    			24..31: colorbox.itemindex:=3;
+    			32..39: colorbox.itemindex:=4;
+    			40..47: colorbox.itemindex:=5;
+    			48..55: colorbox.itemindex:=6;
+    			56..63: colorbox.itemindex:=7;
+				64..127: colorslider.position:=wert;
+    		end;
+    	end;
+    	6:
+    	begin
+    		wert:=get_channel('gobo1');
+    		case wert of
+    			0..7 : gobo1box.itemindex:=0;
+    			8..13 : gobo1box.itemindex:=1;
+    			14..19 : gobo1box.itemindex:=2;
+    			20..25 : gobo1box.itemindex:=3;
+    			26..31 : gobo1box.itemindex:=4;
+    			32..37 : gobo1box.itemindex:=5;
+    			38..43 : gobo1box.itemindex:=6;
+    			44..49 : gobo1box.itemindex:=7;
+    			50..55 : gobo1box.itemindex:=8;
+    			56..63 : gobo1box.itemindex:=9;
+   			end;
+    	end;
+    	7:
+    	begin
+    		wert:=get_channel('gobo2');
+    		case wert of
+    			0..7 : gobo2box.itemindex:=0;
+    			8..15 : gobo2box.itemindex:=1;
+    			16..23 : gobo2box.itemindex:=2;
+    			24..31 : gobo2box.itemindex:=3;
+    			32..39 : gobo2box.itemindex:=4;
+    			40..47 : gobo2box.itemindex:=5;
+    			48..55 : gobo2box.itemindex:=6;
+    			56..63 : gobo2box.itemindex:=7;
+   			end;
+    	end;
+    	8:
+    	begin
+    		wert:=get_channel('gobo2rot');
+    		case wert of
+    			0..127:
+    			begin
+    				gobo2angleslider.position:=wert;
+    			end;
+    			128..255:
+    			begin
+    				gobo2rotslider.position:=wert;
+    			end;
+    		end;
+    	end;
+    	9:
+    	begin
+    		wert:=get_channel('prisma');
+    		case wert of
+    			0..7:
+    			begin
+    				prismabox.itemindex:=0;
+    			end;
+    			8..255:
+    			begin
+    				prismabox.itemindex:=1;
+    				prismaslider.position:=get_channel('prismarot');
+    			end;
+    		end;
+    	end;
+		10:
+		begin
+			prismaslider.position:=get_channel('prismarot');
+		end;
+		11:
+		begin
+			wert:=get_channel('frost');
+    		case wert of
+    			0..7:
+    			begin
+    				frostbox.itemindex:=0;
+    			end;
+    			8..128:
+    			begin
+    				frostbox.itemindex:=1;
+    			end;
+    			129..255:
+    			begin
+    				frostbox.itemindex:=2;
+    			end;
+    		end;
+		end;
+    	12:
+    	begin
+			focusslider.position:=get_channel('focus');
+    	end;
+        // 13: focusfine on special1
+    	14:
+    	begin
+    		wert:=get_channel('shutter');
+    		case wert of
+    			0..15: shutterbox.itemindex:=0;
+				16..131:
+					begin
+						shutterbox.itemindex:=1;
+						shutterslider.position:=(wert-16)/2.8;
+					end;
+    			132..139: shutterbox.itemindex:=0;
+				140..181:
+					begin
+						shutterbox.itemindex:=2;
+						shutterslider.position:=wert-140;
+					end;
+    			182..189: shutterbox.itemindex:=0;
+				190..231:
+					begin
+						shutterbox.itemindex:=3;
+						shutterslider.position:=wert-190;
+					end;
+    			232..239: shutterbox.itemindex:=0;
+				240..247: shutterbox.itemindex:=4;
+    		end;
+    	end;
+    	15:
+    	begin
+			dimmerslider.position:=get_channel('dimmer');
+    	end;
+    	// 16: dimmerfine
+		// 17: reset
+    end;
+	dontrefresh:=false;
+  end;
+  procedure FormClose;
+  begin
+    // diese Funktion wird bei jedem Schließen der Form ausgeführt.
+  end;
+  procedure PositionXYChange(Top, Left: Integer);
+  var
+	phi,r,x,y:single;
+	pan, tilt, panfine, tiltfine:single;
+  begin
+	if usemhcontrol.checked then
+	begin
+		// Moving-Head-Steuerung (Polarkoordinaten)
+		x:=((PositionXY.Left+(PositionXY.Width div 2)-(fadenkreuz.Width/2))/fadenkreuz.Width)*2;	//-1..0..1
+		y:=((PositionXY.Top+(PositionXY.Height div 2)-(fadenkreuz.Width/2))/fadenkreuz.Height)*2;	//-1..0..1
+		r:=sqrt(x*x+y*y);
+	
+		if (r>0) then
+		begin
+			if (y>=0) then
+				phi:=arccos(x/r)
+			else
+				phi:=6.283185307179586476925286766559-arccos(x/r);
+		end else
+			phi:=64;
+		
+		r:=128-((r/2)*255);
+		phi:=(phi/6.283185307179586476925286766559)*255;
+		if 64>=phi then
+			phi:=phi+191
+		else
+			phi:=phi-64;
+	
+		pan:=255-phi;
+		tilt:=255-r;
+	end else
+	begin
+		// Scannersteuerung (Kartesische Koordinaten)
+		pan:=((PositionXY.Left+(PositionXY.Width div 2))/fadenkreuz.Width)*255;
+		tilt:=((PositionXY.Top+(PositionXY.Height div 2))/fadenkreuz.Height)*255;
+	end;
+
+	// Ausgabe
+	if panmirror.checked then
+	begin
+		dontrefresh:=true;
+		set_channel('pan',trunc(255-pan),trunc(255-pan),0);
+		dontrefresh:=true;
+		set_channel('panfine',trunc(frac(255-pan)*255),trunc(frac(255-pan)*255),0);
+	end	else
+	begin
+		dontrefresh:=true;
+		set_channel('pan',trunc(pan),trunc(pan),0);
+		dontrefresh:=true;
+		set_channel('panfine',trunc(frac(pan)*255),trunc(frac(pan)*255),0);
+	end;
+	if tiltmirror.checked then
+	begin
+		dontrefresh:=true;
+		set_channel('tilt',trunc(255-tilt),trunc(255-tilt),0);
+		dontrefresh:=true;
+		set_channel('tiltfine',trunc(frac(255-tilt)*255),trunc(frac(255-tilt)*255),0);
+	end	else
+	begin
+		dontrefresh:=true;
+		set_channel('tilt',trunc(tilt),trunc(tilt),0);
+		dontrefresh:=true;
+		set_channel('tiltfine',trunc(frac(tilt)*255),trunc(frac(tilt)*255),0);
+	end;
+  end;
+  procedure ColorBoxChange;
+  begin
+		case colorbox.itemindex of
+			0: set_channel('color1', 0, 0, 0);
+			1: set_channel('color1', 8, 8, 0);
+			2: set_channel('color1', 16, 16, 0);
+			3: set_channel('color1', 24, 24, 0);
+			4: set_channel('color1', 32, 32, 0);
+			5: set_channel('color1', 40, 40, 0);
+			6: set_channel('color1', 48, 48, 0);
+			7: set_channel('color1', 56, 56, 0);
+		end;
+  end;
+  procedure dimmersliderchange;
+  begin
+    dontrefresh:=true;
+    set_channel('dimmer',dimmerslider.position,dimmerslider.position,0);
+  end;
+  procedure shuttersliderchange;
+  begin
+    dontrefresh:=true;
+    case shutterbox.itemindex of
+    	0:
+    	begin
+    		set_channel('shutter',0,0,0);
+    	end;
+    	1:
+    	begin
+    		set_channel('shutter',shutterslider.position*2.8+16,shutterslider.position*2.8+16,0);
+    	end;
+    	2:
+    	begin
+    		set_channel('shutter',shutterslider.position+140,shutterslider.position+140,0);
+    	end;
+    	3:
+    	begin
+    		set_channel('shutter',shutterslider.position+190,shutterslider.position+190,0);
+    	end;
+    	4:
+    	begin
+    		set_channel('shutter',shutterslider.position+240,shutterslider.position+240,0);
+    	end;
+		end;
+  end;
+  procedure frostboxchange;
+  begin
+    dontrefresh:=true;
+  	case frostbox.itemindex of
+  		0: set_channel('frost', 0, 0, 0);
+  		1: set_channel('frost', 10, 10, 0);
+  		2: set_channel('frost', 255, 255, 0);
+  	end;
+  end;
+  procedure gobo1boxchange;
+  begin
+    dontrefresh:=true;
+  	case gobo1box.itemindex of
+  		0: set_channel('gobo1', 0, 0, 0);
+  		1: set_channel('gobo1', 8, 8, 0);
+  		2: set_channel('gobo1', 14, 14, 0);
+  		3: set_channel('gobo1', 20, 20, 0);
+  		4: set_channel('gobo1', 26, 26, 0);
+  		5: set_channel('gobo1', 32, 32, 0);
+  		6: set_channel('gobo1', 38, 38, 0);
+  		7: set_channel('gobo1', 44, 44, 0);
+  		8: set_channel('gobo1', 50, 50, 0);
+  		9: set_channel('gobo1', 56, 56, 0);
+  	end;
+  end;
+  procedure gobo2boxchange;
+  begin
+    dontrefresh:=true;
+  	case gobo2box.itemindex of
+  		0: set_channel('gobo2', 0, 0, 0);
+  		1: set_channel('gobo2', 8, 8, 0);
+  		2: set_channel('gobo2', 16, 16, 0);
+  		3: set_channel('gobo2', 24, 24, 0);
+  		4: set_channel('gobo2', 32, 32, 0);
+  		5: set_channel('gobo2', 40, 40, 0);
+  		6: set_channel('gobo2', 48, 48, 0);
+  		7: set_channel('gobo2', 56, 56, 0);
+  	end;
+  end;
+  procedure gobo2anglesliderchange;
+  begin
+    dontrefresh:=true;
+		set_channel('gobo2rot', gobo2angleslider.position, gobo2angleslider.position, 0);
+  end;
+  procedure gobo2rotsliderchange;
+  begin
+    dontrefresh:=true;
+		set_channel('gobo2rot', gobo2rotslider.position, gobo2rotslider.position, 0);
+  end;
+  procedure prismasliderchange;
+  begin
+    dontrefresh:=true;
+    case prismabox.itemindex of
+    	0: set_channel('prismarot', 0, 0, 0);
+    	1: set_channel('prismarot', prismaslider.position, prismaslider.position, 0);
+    end;
+  end;
+  procedure focussliderchange;
+  begin
+	dontrefresh:=true;
+    set_channel('focus', focusslider.position, focusslider.position, 0);
+  end;
+  procedure resetbtnclick;
+  begin
+    set_channel('special3', 255, 255, 0);
+    ShowMessage('Klicken Sie auf OK, wenn der Reset ausgeführt wird...');
+		set_channel('special3', 0, 0, 0);
+  end;
+  procedure colorsliderchange;
+  begin
+    DontRefresh:=true;
+    set_channel('color1',colorslider.position,colorslider.position,0);
+  end;
+  procedure speedsliderchange;
+  begin
+  	dontrefresh:=true;
+    set_channel('speed', speedslider.position, speedslider.position, 0);
+  end;
+  end.
+ </code>
+</device>

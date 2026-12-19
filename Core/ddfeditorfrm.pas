@@ -2941,7 +2941,11 @@ begin
   if key=vk_tab then
   begin
     LockWindow(memo2.Handle);
-    memo2.SelText:='  ';
+    try
+      memo2.SelText:='  ';
+    finally
+      UnLockWindow(memo2.Handle);
+    end;
   end;
 end;
 

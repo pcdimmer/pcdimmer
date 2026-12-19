@@ -26,6 +26,7 @@ uses
   ToolWin, ImgList, ShellApi, ActnColorMaps, ActnMan, Printers,
   Math, DateUtils, Grids, CheckLst, MPlayer, Variants, MMSystem,
   ComObj, ActiveX, WinINet, WinSock, Contnrs,
+  DimmerEngine,
   // eigene Units
   insscene, SetNames, splashscreen, optionen, About, Action,
   pat, gpl, protocol, presskey, skripttimer_edit, blenddownfrm, progressscreen,
@@ -1071,14 +1072,19 @@ type
     channel_endvalue:array[1..chan] of byte;
     channel_value:array[1..chan] of byte;
     channel_value_highresolution:array[1..chan] of Single; // auf 7-8 Stellen genau - sollte hier reichen ;-)
-    channel_value_highresolution_filtered: Single; // auf 7-8 Stellen genau - sollte hier reichen ;-)
     channel_minvalue:array[1..chan] of byte;
     channel_maxvalue:array[1..chan] of byte;
     channel_dimmcurve:array[1..chan] of byte;
     channel_absolutedimmcurve:array[1..chan] of byte;
     changedchannels:array[1..chan] of boolean;
-    DimmerKernelChannelArray:Array of Pointer;
-    pDimmerChannel,pDimmerKernelChannel,pDimmerKernelChannel2:^tDimmerKernelChannel;
+    Engine:TDimmerEngine;   // Dimmerkernel für Lichtkanäle, läuft in einem eigenen Thread. Siehe DimmerEngine.pas
+    UIEngine:TDimmerEngine; // Überblendungen von Audio und Befehlen. Diese bedienen Fenster und laufen daher ohne Thread
+    EngineChanges:TEngineChanges;
+    EngineChangesActive:boolean;
+    DeviceMap:TDeviceMap;   // Zuordnung Kanal -> Geräte, Zugriff nur über FindDeviceEntry()
+    DeviceMapValid:boolean;
+    DeviceMapSignature:Cardinal;
+    DeviceMapChecked:Cardinal;
 //    MeasureKernelLaufzeit:boolean;
     KernelLaufzeit:Double;
 
@@ -1221,6 +1227,18 @@ type
 
     procedure AddToOpenHistory(FileName: string);
     function SetThreadAffinityMaskByID(ID, AffinityMask: Cardinal): Boolean;
+    procedure CreateEngine;
+    function GetDeviceMapSignature:Cardinal;
+    procedure InvalidateDeviceMap; // nach jeder Änderung an Geräteliste, Startadressen oder Kanaltypen aufrufen
+    function FindDeviceEntry(Address:integer):integer;
+    procedure RefreshVirtualDimmerColors(Device:integer);
+    procedure ProcessEngineChanges;
+    procedure AnnounceFade(address,startvalue,endvalue,fadetime:integer);
+    procedure GetFineChannel(address:integer; var IsPanTiltChannel:boolean; var FineChannel:Word);
+    procedure EngineFadeFinished(Channel:integer);
+    function DimmerkernelJobCount:integer;
+    procedure EngineAudioJob(Job:PDimmerKernelChannel);
+    procedure EngineCommandJob(Job:PDimmerKernelChannel);
 
     procedure StartScene(ID:TGUID; NoFadetime, NoDelay:boolean);overload;
     procedure StartScene(ID:TGUID; NoFadetime, NoDelay:boolean; Fadetime:integer);overload;
@@ -1738,6 +1756,8 @@ var
 begin
   // PC_DIMMER nur auf dem ersten CPU-Core ausführen (andernfalls Abstürze durch BASS.DLL!!!)
   SetProcessAffinityMask(GetCurrentProcess, 1); // 1=CPU0 , 2=CPU1
+
+  CreateEngine;
 
   ///////////////////////////////
   // SPLASHSCREEN
@@ -2534,25 +2554,285 @@ begin
   senddata(address, startvalue, endvalue, fadetime, 0);
 end;
 
-procedure TMainform.Senddata(address,startvalue,endvalue,fadetime:integer; delay:integer);
+// Teilt allen Plugins mit, dass ein Dimmvorgang beginnt (fadetime>0) oder ein Wert gesetzt wurde (fadetime=0)
+procedure TMainform.AnnounceFade(address,startvalue,endvalue,fadetime:integer);
 var
-  i,j,k,m,oldstartvalue,oldendvalue:integer;
+  i,k:integer;
   newname:string[255];
   useCalibrationValue:boolean;
   startvalue_Calibrated,endvalue_Calibrated:integer;
   P01x,P01y:single;
   Px,Py,valuex,valuey:double;
-  SetStartValue:boolean;
-  DimmerChannel:TDimmerKernelChannel;
-  IsPanTiltChannel: boolean;
-  FineChannel:Word;
+  Entry:integer;
+  Kind:byte;
   virtualdimmerfaktor:single;
-  panchan, tiltchan, panfinechan, tiltfinechan:integer;
+  panfinechan, tiltfinechan:integer;
 begin
-  // hier ist 255=aus und 0=100%
+  startvalue_Calibrated:=0;
+  endvalue_Calibrated:=0;
+
+  // Werte an Plugin-DLLs senden
+  // Strings für Plugins nullterminieren
+  newname:=data.names[address]+#0;
+  for i:=0 to length(ProgramPlugins)-1 do
+  begin
+    if (@ProgramPlugins[i].SendData<>nil) then
+    begin
+      ProgramPlugins[i].SendData(address,startvalue,endvalue,fadetime,@newname);
+    end;
+  end;
+
+  // Eintragen, dass für diesen Kanal ein neuer Wert gesetzt wurde
+  if channel_value[address]<>(255-endvalue) then
+    changedchannels[address]:=true;
+
+  // Werte an Output-DLLs senden
+  if (not IsFreezeMode) then
+  begin
+    useCalibrationValue:=false;
+
+    // bilineare Interpolation durchführen k,l,m,valuex,valuey
+    // alle Geräte durchlaufen, die den aktuellen Kanal verwenden
+    Entry:=FindDeviceEntry(address);
+    while Entry>=0 do
+    begin
+      k:=DeviceMap.Entries[Entry].Device;
+      Kind:=DeviceMap.Entries[Entry].Kind;
+      Entry:=DeviceMap.Entries[Entry].Next;
+
+      begin
+        // Filterfunktionen für Pan, Tilt, Dimmer und Farbkanäle RGBA
+        // !! Achtung weitere Filterfunktion findet in der Funktion .senddata statt!!
+
+        // prüfen, ob ein Gerät den zu ändernden Kanal als PAN(fine) oder TILT(fine) nutzt
+        if Kind in [ckPan, ckPanFine, ckTilt, ckTiltFine] then
+        begin
+          // Gerät nutzt bei aktuellem Kanal PAN(fine) oder TILT(fine)
+          // finde Kanäle für PAN, PANFINE, TILT und TILTFINE
+          panfinechan:=DeviceMap.Devices[k].PanFine;
+          tiltfinechan:=DeviceMap.Devices[k].TiltFine;
+
+          if Kind=ckPan then
+          begin // falls aktueller Kanal PAN
+            mainform.devices[k].Panstartvalue:=startvalue;
+            mainform.devices[k].Panendvalue:=endvalue;
+          end;
+
+          if Kind=ckTilt then
+          begin // falls aktueller Kanal TILT
+            mainform.devices[k].Tiltstartvalue:=startvalue;
+            mainform.devices[k].Tiltendvalue:=endvalue;
+          end;
+
+          if Kind=ckPanFine then
+          begin // falls aktueller Kanal PANFINE
+            mainform.devices[k].PanFinestartvalue:=startvalue;
+            mainform.devices[k].PanFineendvalue:=endvalue;
+          end;
+
+          if Kind=ckTiltFine then
+          begin // falls aktueller Kanal TILTFINE
+            mainform.devices[k].TiltFinestartvalue:=startvalue;
+            mainform.devices[k].TiltFineendvalue:=endvalue;
+          end;
+
+          // Startwert berechnen
+          if (panfinechan>-1) and (tiltfinechan>-1) then
+          begin
+            // Fine-Kanäle sind vorhanden
+            // Punkt mit 16-Bit X/Y-Koordinaten erzeugen
+            Px:=devices[k].PanStartvalue+(devices[k].PanFineStartvalue/(maxres+1));
+            Py:=devices[k].TiltStartvalue+(devices[k].TiltFineStartvalue/(maxres+1));
+          end else
+          begin
+            // keine Fine-Kanäle vorhanden
+            // Punkt mit 8-Bit X/Y-Koordinaten erzeugen
+            Px:=devices[k].PanStartvalue;
+            Py:=devices[k].TiltStartvalue;
+          end;
+
+          if (devices[k].typeofscannercalibration>0) then
+          begin
+            // Gerätekalibrierung dauerhaft anwenden
+            // bilineare Interpolation durchführen
+            P01x:=Px/(maxres);
+            P01y:=Py/(maxres);
+            valuex:=trunc((1-P01x)*(1-P01y)*mainform.devices[k].ScannerCalibrations[mainform.devices[k].typeofscannercalibration].PointA.x+(1-P01x)*P01y*mainform.devices[k].ScannerCalibrations[mainform.devices[k].typeofscannercalibration].PointD.x+P01x*(1-P01y)*mainform.devices[k].ScannerCalibrations[mainform.devices[k].typeofscannercalibration].PointB.x+P01x*P01y*mainform.devices[k].ScannerCalibrations[mainform.devices[k].typeofscannercalibration].PointC.x);
+            valuey:=trunc((1-P01x)*(1-P01y)*mainform.devices[k].ScannerCalibrations[mainform.devices[k].typeofscannercalibration].PointA.y+(1-P01x)*P01y*mainform.devices[k].ScannerCalibrations[mainform.devices[k].typeofscannercalibration].PointD.y+P01x*(1-P01y)*mainform.devices[k].ScannerCalibrations[mainform.devices[k].typeofscannercalibration].PointB.y+P01x*P01y*mainform.devices[k].ScannerCalibrations[mainform.devices[k].typeofscannercalibration].PointC.y);
+          end else
+          begin
+            valuex:=Px;
+            valuey:=Py;
+          end;
+
+          if not devices[k].invertpan then
+          begin
+            if Kind=ckPan then
+              startvalue_Calibrated:=trunc(valuex);
+            if Kind=ckPanFine then
+              startvalue_Calibrated:=trunc(frac(valuex)*(maxres+1));
+          end else
+          begin
+            if Kind=ckPan then
+              startvalue_Calibrated:=maxres-trunc(valuex);
+            if Kind=ckPanFine then
+              startvalue_Calibrated:=maxres-trunc(frac(valuex)*(maxres+1));
+          end;
+          if not devices[k].inverttilt then
+          begin
+            if Kind=ckTilt then
+              startvalue_Calibrated:=trunc(valuey);
+            if Kind=ckTiltFine then
+              startvalue_Calibrated:=trunc(frac(valuey)*(maxres+1));
+          end else
+          begin
+            if Kind=ckTilt then
+              startvalue_Calibrated:=maxres-trunc(valuey);
+            if Kind=ckTiltFine then
+              startvalue_Calibrated:=maxres-trunc(frac(valuey)*(maxres+1));
+          end;
+
+          // Endwert berechnen
+          if (panfinechan>-1) and (tiltfinechan>-1) then
+          begin
+            // Fine-Kanäle sind vorhanden
+            // Punkt mit 16-Bit X/Y-Koordinaten erzeugen
+            Px:=devices[k].PanEndvalue+(devices[k].PanFineEndvalue/(maxres+1));
+            Py:=devices[k].TiltEndvalue+(devices[k].TiltFineEndvalue/(maxres+1));
+          end else
+          begin
+            // keine Fine-Kanäle vorhanden
+            // Punkt mit 8-Bit X/Y-Koordinaten erzeugen
+            Px:=devices[k].PanEndvalue;
+            Py:=devices[k].TiltEndvalue;
+          end;
+
+          if (devices[k].typeofscannercalibration>0) then
+          begin
+            // Gerätekalibrierung dauerhaft anwenden
+            // bilineare Interpolation durchführen
+            P01x:=Px/(maxres+1);
+            P01y:=Py/(maxres+1);
+            valuex:=trunc((1-P01x)*(1-P01y)*mainform.devices[k].ScannerCalibrations[mainform.devices[k].typeofscannercalibration].PointA.x+(1-P01x)*P01y*mainform.devices[k].ScannerCalibrations[mainform.devices[k].typeofscannercalibration].PointD.x+P01x*(1-P01y)*mainform.devices[k].ScannerCalibrations[mainform.devices[k].typeofscannercalibration].PointB.x+P01x*P01y*mainform.devices[k].ScannerCalibrations[mainform.devices[k].typeofscannercalibration].PointC.x);
+            valuey:=trunc((1-P01x)*(1-P01y)*mainform.devices[k].ScannerCalibrations[mainform.devices[k].typeofscannercalibration].PointA.y+(1-P01x)*P01y*mainform.devices[k].ScannerCalibrations[mainform.devices[k].typeofscannercalibration].PointD.y+P01x*(1-P01y)*mainform.devices[k].ScannerCalibrations[mainform.devices[k].typeofscannercalibration].PointB.y+P01x*P01y*mainform.devices[k].ScannerCalibrations[mainform.devices[k].typeofscannercalibration].PointC.y);
+          end else
+          begin
+            valuex:=Px;
+            valuey:=Py;
+          end;
+
+          if not devices[k].invertpan then
+          begin
+            if Kind=ckPan then
+              endvalue_Calibrated:=trunc(valuex);
+            if Kind=ckPanFine then
+              endvalue_Calibrated:=trunc(frac(valuex)*(maxres+1));
+          end else
+          begin
+            if Kind=ckPan then
+              endvalue_Calibrated:=maxres-trunc(valuex);
+            if Kind=ckPanFine then
+              endvalue_Calibrated:=maxres-trunc(frac(valuex)*(maxres+1));
+          end;
+          if not devices[k].inverttilt then
+          begin
+            if Kind=ckTilt then
+              endvalue_Calibrated:=trunc(valuey);
+            if Kind=ckTiltFine then
+              endvalue_Calibrated:=trunc(frac(valuey)*(maxres+1));
+          end else
+          begin
+            if Kind=ckTilt then
+              endvalue_Calibrated:=maxres-trunc(valuey);
+            if Kind=ckTiltFine then
+              endvalue_Calibrated:=maxres-trunc(frac(valuey)*(maxres+1));
+          end;
+
+          useCalibrationValue:=true;
+        end;
+
+        if Kind in [ckDimmer, ckColor] then
+        begin
+          // falls aktueller Kanal DIMMER, R, G, B, A, UV, C, M, Y
+          startvalue_Calibrated:=round(((maxres-masterform.dimmermaster.position)/maxres)*startvalue);
+          endvalue_Calibrated:=round(((maxres-masterform.dimmermaster.position)/maxres)*endvalue);
+          useCalibrationValue:=true;
+
+          if devices[k].hasVirtualRGBAWDimmer then
+          begin
+            if Kind=ckColor then
+            begin
+              // falls aktueller Kanal R,G,B,A,W, UV, C, M, Y
+              virtualdimmerfaktor:=(geraetesteuerung.get_channel(devices[k].ID, 'DIMMER')/maxres)*((maxres-masterform.dimmermaster.position)/maxres);
+              startvalue_Calibrated:=round(maxres-(virtualdimmerfaktor*(maxres-startvalue)));
+              endvalue_Calibrated:=round(maxres-(virtualdimmerfaktor*(maxres-endvalue)));
+              useCalibrationValue:=true;
+            end;
+            if Kind=ckDimmer then
+              RefreshVirtualDimmerColors(k);
+          end;
+        end;
+      end;
+    end;
+
+    DMXOutPackets:=DMXOutPackets+1;
+
+    for i:=0 to length(OutputPlugins)-1 do
+    begin
+	      if OutputPlugins[i].IsActive and (@OutputPlugins[i].SendData<>nil) and (not (OutputPlugins[i].IsSending)) and
+        (address>=OutputPlugins[i].Startaddress) and (address<=OutputPlugins[i].Stopaddress) and
+        ((address-OutputPlugins[i].Startaddress+1)>=1) and ((address-OutputPlugins[i].Startaddress+1)<=8192) then
+      begin
+        if useCalibrationValue then
+          OutputPlugins[i].SendData(address-OutputPlugins[i].Startaddress+1,startvalue_Calibrated,endvalue_Calibrated,fadetime,@newname)
+        else
+          OutputPlugins[i].SendData(address-OutputPlugins[i].Startaddress+1,FilterWithDimmcurve(address,startvalue),FilterWithDimmcurve(address,endvalue),fadetime,@newname);
+      end;
+    end;
+  end;
+end;
+
+// Ermittelt, ob ein Kanal PAN oder TILT ist und welcher Kanal dessen Feinauflösung übernimmt (0 = keiner)
+procedure TMainform.GetFineChannel(address:integer; var IsPanTiltChannel:boolean; var FineChannel:Word);
+var
+  k, Entry, Offset:integer;
+begin
   IsPanTiltChannel:=false;
   FineChannel:=0;
 
+  Entry:=FindDeviceEntry(address);
+  while Entry>=0 do
+  begin
+    k:=DeviceMap.Entries[Entry].Device;
+    Offset:=-1;
+    case DeviceMap.Entries[Entry].Kind of
+      ckPan:
+      begin
+        IsPanTiltChannel:=true;
+        Offset:=DeviceMap.Devices[k].PanFine;
+      end;
+      ckTilt:
+      begin
+        IsPanTiltChannel:=true;
+        Offset:=DeviceMap.Devices[k].TiltFine;
+      end;
+      ckPanFine, ckTiltFine: IsPanTiltChannel:=false;
+    end;
+    if Offset>-1 then
+      FineChannel:=devices[k].Startaddress+Offset;
+    Entry:=DeviceMap.Entries[Entry].Next;
+  end;
+end;
+
+procedure TMainform.Senddata(address,startvalue,endvalue,fadetime:integer; delay:integer);
+var
+  i,j:integer;
+  SetStartValue:boolean;
+  Job:PDimmerKernelChannel;
+  IsPanTiltChannel:boolean;
+  FineChannel:Word;
+begin
+  // hier ist 255=aus und 0=100%
   if address<1 then exit;
   if address>lastchan then exit;
 
@@ -2582,39 +2862,20 @@ begin
   begin
     IsBlackoutMode:=false;
 
-    startvalue_Calibrated:=0;
-    endvalue_Calibrated:=0;
-
     // Werte umrechnen
     startvalue:=maxres-startvalue;
     endvalue:=maxres-endvalue;
-
-    oldstartvalue:=startvalue;
-    oldendvalue:=endvalue;
 
     if (delay=0) then
     begin
       if fadetime=0 then
       begin // Wert ohne Dimmerkernel ausgeben, da Fadetime=0 und Delay=0
-        // Zunächst alle anderen Dimmerkanäle im Dimmerkernel mit gleicher Adresse zum Löschen freigeben, sofern sie bereits dimmen
-        for j:=length(DimmerKernelChannelArray)-1 downto 0 do
-        begin
-          pDimmerChannel:=DimmerKernelChannelArray[j];
-          if (pDimmerChannel.channel=address) and (pDimmerChannel.channel_delay=0) then
-          begin
-            // Kanal hat kein Delay und hat gleiche Adresse. Also kann gelöscht werden.
-            channel_endvalue[pDimmerChannel.channel]:=channel_value[pDimmerChannel.channel];
-            pDimmerChannel.DeleteChannel:=true;
-          end;
-        end;
-
-        data.ch[address]:=maxres-endvalue;
-        channel_value[address]:=endvalue;
-        channel_endvalue[address]:=endvalue;
+        // Setzt data.ch, channel_value und channel_endvalue und beendet bereits laufende Dimmvorgänge dieses Kanals
+        Engine.SetImmediate(address, endvalue);
 
         // Daten per internem Nachrichtensystem verbreiten
         if (not IsFreezeMode) then
-          SendMSG(MSG_ACTUALCHANNELVALUE,address,channel_value[address]);
+          SendMSG(MSG_ACTUALCHANNELVALUE,address,endvalue);
 
         if (not startingup) then
         begin
@@ -2630,316 +2891,47 @@ begin
         end;
       end;
 
-      // Werte an Plugin-DLLs senden
-      // Strings für Plugins nullterminieren
-      newname:=data.names[address]+#0;
-      for i:=0 to length(ProgramPlugins)-1 do
-      begin
-        if (@ProgramPlugins[i].SendData<>nil) then
-        begin
-          ProgramPlugins[i].SendData(address,oldstartvalue,oldendvalue,fadetime,@newname);
-        end;
-      end;
-
-      // Eintragen, dass für diesen Kanal ein neuer Wert gesetzt wurde
-      if channel_value[address]<>(255-endvalue) then
-        changedchannels[address]:=true;
-
-      // Werte an Output-DLLs senden
-      if (not IsFreezeMode) then
-      begin
-        useCalibrationValue:=false;
-
-        // bilineare Interpolation durchführen k,l,m,valuex,valuey
-        for k:=0 to length(devices)-1 do
-        begin
-          if ((address-devices[k].Startaddress)<length(devices[k].kanaltyp)) and ((address-devices[k].Startaddress)>=0) then
-          begin
-            // Filterfunktionen für Pan, Tilt, Dimmer und Farbkanäle RGBA
-            // !! Achtung weitere Filterfunktion findet in der Funktion .senddata statt!!
-
-            // prüfen, ob ein Gerät den zu ändernden Kanal als PAN(fine) oder TILT(fine) nutzt
-            if ((devices[k].kanaltyp[address-devices[k].Startaddress]='pan') or (devices[k].kanaltyp[address-devices[k].Startaddress]='panfine') or (devices[k].kanaltyp[address-devices[k].Startaddress]='tilt') or (devices[k].kanaltyp[address-devices[k].Startaddress]='tiltfine')) then
-            begin
-              // Gerät nutzt bei aktuellem Kanal PAN(fine) oder TILT(fine)
-              // finde Kanäle für PAN, PANFINE, TILT und TILTFINE
-              panfinechan:=-1;
-              tiltfinechan:=-1;
-              for m:=0 to devices[k].MaxChan-1 do
-              begin
-                if (lowercase(devices[k].kanaltyp[m])='pan') then
-                  panchan:=m;
-                if (lowercase(devices[k].kanaltyp[m])='tilt') then
-                  tiltchan:=m;
-                if (lowercase(devices[k].kanaltyp[m])='panfine') then
-                  panfinechan:=m;
-                if (lowercase(devices[k].kanaltyp[m])='tiltfine') then
-                  tiltfinechan:=m;
-              end;
-
-              if (devices[k].kanaltyp[address-devices[k].Startaddress]='pan') then
-              begin // falls aktueller Kanal PAN
-                mainform.devices[k].Panstartvalue:=startvalue;
-                mainform.devices[k].Panendvalue:=endvalue;
-                IsPanTiltChannel:=true;
-                if panfinechan>-1 then
-                  FineChannel:=devices[k].Startaddress+panfinechan;
-              end;
-
-              if (devices[k].kanaltyp[address-devices[k].Startaddress]='tilt') then
-              begin // falls aktueller Kanal TILT
-                mainform.devices[k].Tiltstartvalue:=startvalue;
-                mainform.devices[k].Tiltendvalue:=endvalue;
-                IsPanTiltChannel:=true;
-                if tiltfinechan>-1 then
-                  FineChannel:=devices[k].Startaddress+tiltfinechan;
-              end;
-
-              if (devices[k].kanaltyp[address-devices[k].Startaddress]='panfine') then
-              begin // falls aktueller Kanal PANFINE
-                mainform.devices[k].PanFinestartvalue:=startvalue;
-                mainform.devices[k].PanFineendvalue:=endvalue;
-                IsPanTiltChannel:=false;
-              end;
-
-              if (devices[k].kanaltyp[address-devices[k].Startaddress]='tiltfine') then
-              begin // falls aktueller Kanal TILTFINE
-                mainform.devices[k].TiltFinestartvalue:=startvalue;
-                mainform.devices[k].TiltFineendvalue:=endvalue;
-                IsPanTiltChannel:=false;
-              end;
-
-              // Startwert berechnen
-              if (panfinechan>-1) and (tiltfinechan>-1) then
-              begin
-                // Fine-Kanäle sind vorhanden
-                // Punkt mit 16-Bit X/Y-Koordinaten erzeugen
-                Px:=devices[k].PanStartvalue+(devices[k].PanFineStartvalue/(maxres+1));
-                Py:=devices[k].TiltStartvalue+(devices[k].TiltFineStartvalue/(maxres+1));
-              end else
-              begin
-                // keine Fine-Kanäle vorhanden
-                // Punkt mit 8-Bit X/Y-Koordinaten erzeugen
-                Px:=devices[k].PanStartvalue;
-                Py:=devices[k].TiltStartvalue;
-              end;
-
-              if (devices[k].typeofscannercalibration>0) then
-              begin
-                // Gerätekalibrierung dauerhaft anwenden
-                // bilineare Interpolation durchführen
-                P01x:=Px/(maxres);
-                P01y:=Py/(maxres);
-                valuex:=trunc((1-P01x)*(1-P01y)*mainform.devices[k].ScannerCalibrations[mainform.devices[k].typeofscannercalibration].PointA.x+(1-P01x)*P01y*mainform.devices[k].ScannerCalibrations[mainform.devices[k].typeofscannercalibration].PointD.x+P01x*(1-P01y)*mainform.devices[k].ScannerCalibrations[mainform.devices[k].typeofscannercalibration].PointB.x+P01x*P01y*mainform.devices[k].ScannerCalibrations[mainform.devices[k].typeofscannercalibration].PointC.x);
-                valuey:=trunc((1-P01x)*(1-P01y)*mainform.devices[k].ScannerCalibrations[mainform.devices[k].typeofscannercalibration].PointA.y+(1-P01x)*P01y*mainform.devices[k].ScannerCalibrations[mainform.devices[k].typeofscannercalibration].PointD.y+P01x*(1-P01y)*mainform.devices[k].ScannerCalibrations[mainform.devices[k].typeofscannercalibration].PointB.y+P01x*P01y*mainform.devices[k].ScannerCalibrations[mainform.devices[k].typeofscannercalibration].PointC.y);
-              end else
-              begin
-                valuex:=Px;
-                valuey:=Py;
-              end;
-
-              if not devices[k].invertpan then
-              begin
-                if (lowercase(devices[k].kanaltyp[address-devices[k].Startaddress])='pan') then
-                  startvalue_Calibrated:=trunc(valuex);
-                if (lowercase(devices[k].kanaltyp[address-devices[k].Startaddress])='panfine') then
-                  startvalue_Calibrated:=trunc(frac(valuex)*(maxres+1));
-              end else
-              begin
-                if (lowercase(devices[k].kanaltyp[address-devices[k].Startaddress])='pan') then
-                  startvalue_Calibrated:=maxres-trunc(valuex);
-                if (lowercase(devices[k].kanaltyp[address-devices[k].Startaddress])='panfine') then
-                  startvalue_Calibrated:=maxres-trunc(frac(valuex)*(maxres+1));
-              end;
-              if not devices[k].inverttilt then
-              begin
-                if (lowercase(devices[k].kanaltyp[address-devices[k].Startaddress])='tilt') then
-                  startvalue_Calibrated:=trunc(valuey);
-                if (lowercase(devices[k].kanaltyp[address-devices[k].Startaddress])='tiltfine') then
-                  startvalue_Calibrated:=trunc(frac(valuey)*(maxres+1));
-              end else
-              begin
-                if (lowercase(devices[k].kanaltyp[address-devices[k].Startaddress])='tilt') then
-                  startvalue_Calibrated:=maxres-trunc(valuey);
-                if (lowercase(devices[k].kanaltyp[address-devices[k].Startaddress])='tiltfine') then
-                  startvalue_Calibrated:=maxres-trunc(frac(valuey)*(maxres+1));
-              end;
-
-              // Endwert berechnen
-              if (panfinechan>-1) and (tiltfinechan>-1) then
-              begin
-                // Fine-Kanäle sind vorhanden
-                // Punkt mit 16-Bit X/Y-Koordinaten erzeugen
-                Px:=devices[k].PanEndvalue+(devices[k].PanFineEndvalue/(maxres+1));
-                Py:=devices[k].TiltEndvalue+(devices[k].TiltFineEndvalue/(maxres+1));
-              end else
-              begin
-                // keine Fine-Kanäle vorhanden
-                // Punkt mit 8-Bit X/Y-Koordinaten erzeugen
-                Px:=devices[k].PanEndvalue;
-                Py:=devices[k].TiltEndvalue;
-              end;
-
-              if (devices[k].typeofscannercalibration>0) then
-              begin
-                // Gerätekalibrierung dauerhaft anwenden
-                // bilineare Interpolation durchführen
-                P01x:=Px/(maxres+1);
-                P01y:=Py/(maxres+1);
-                valuex:=trunc((1-P01x)*(1-P01y)*mainform.devices[k].ScannerCalibrations[mainform.devices[k].typeofscannercalibration].PointA.x+(1-P01x)*P01y*mainform.devices[k].ScannerCalibrations[mainform.devices[k].typeofscannercalibration].PointD.x+P01x*(1-P01y)*mainform.devices[k].ScannerCalibrations[mainform.devices[k].typeofscannercalibration].PointB.x+P01x*P01y*mainform.devices[k].ScannerCalibrations[mainform.devices[k].typeofscannercalibration].PointC.x);
-                valuey:=trunc((1-P01x)*(1-P01y)*mainform.devices[k].ScannerCalibrations[mainform.devices[k].typeofscannercalibration].PointA.y+(1-P01x)*P01y*mainform.devices[k].ScannerCalibrations[mainform.devices[k].typeofscannercalibration].PointD.y+P01x*(1-P01y)*mainform.devices[k].ScannerCalibrations[mainform.devices[k].typeofscannercalibration].PointB.y+P01x*P01y*mainform.devices[k].ScannerCalibrations[mainform.devices[k].typeofscannercalibration].PointC.y);
-              end else
-              begin
-                valuex:=Px;
-                valuey:=Py;
-              end;
-
-              if not devices[k].invertpan then
-              begin
-                if (lowercase(devices[k].kanaltyp[address-devices[k].Startaddress])='pan') then
-                  endvalue_Calibrated:=trunc(valuex);
-                if (lowercase(devices[k].kanaltyp[address-devices[k].Startaddress])='panfine') then
-                  endvalue_Calibrated:=trunc(frac(valuex)*(maxres+1));
-              end else
-              begin
-                if (lowercase(devices[k].kanaltyp[address-devices[k].Startaddress])='pan') then
-                  endvalue_Calibrated:=maxres-trunc(valuex);
-                if (lowercase(devices[k].kanaltyp[address-devices[k].Startaddress])='panfine') then
-                  endvalue_Calibrated:=maxres-trunc(frac(valuex)*(maxres+1));
-              end;
-              if not devices[k].inverttilt then
-              begin
-                if (lowercase(devices[k].kanaltyp[address-devices[k].Startaddress])='tilt') then
-                  endvalue_Calibrated:=trunc(valuey);
-                if (lowercase(devices[k].kanaltyp[address-devices[k].Startaddress])='tiltfine') then
-                  endvalue_Calibrated:=trunc(frac(valuey)*(maxres+1));
-              end else
-              begin
-                if (lowercase(devices[k].kanaltyp[address-devices[k].Startaddress])='tilt') then
-                  endvalue_Calibrated:=maxres-trunc(valuey);
-                if (lowercase(devices[k].kanaltyp[address-devices[k].Startaddress])='tiltfine') then
-                  endvalue_Calibrated:=maxres-trunc(frac(valuey)*(maxres+1));
-              end;
-
-              useCalibrationValue:=true;
-            end;
-
-            if (devices[k].kanaltyp[address-devices[k].Startaddress]='dimmer') or (devices[k].kanaltyp[address-devices[k].Startaddress]='r') or
-             (devices[k].kanaltyp[address-devices[k].Startaddress]='g') or (devices[k].kanaltyp[address-devices[k].Startaddress]='b') or
-             (devices[k].kanaltyp[address-devices[k].Startaddress]='a') or (devices[k].kanaltyp[address-devices[k].Startaddress]='w') or
-             (devices[k].kanaltyp[address-devices[k].Startaddress]='uv') or (devices[k].kanaltyp[address-devices[k].Startaddress]='c') or
-             (devices[k].kanaltyp[address-devices[k].Startaddress]='m') or (devices[k].kanaltyp[address-devices[k].Startaddress]='y') then
-            begin
-              // falls aktueller Kanal DIMMER, R, G, B, A, UV, C, M, Y
-              startvalue_Calibrated:=round(((maxres-masterform.dimmermaster.position)/maxres)*startvalue);
-              endvalue_Calibrated:=round(((maxres-masterform.dimmermaster.position)/maxres)*endvalue);
-              useCalibrationValue:=true;
-
-              if devices[k].hasVirtualRGBAWDimmer then
-              begin
-                if ((devices[k].kanaltyp[address-devices[k].Startaddress]='r') or
-                  (devices[k].kanaltyp[address-devices[k].Startaddress]='g') or
-                  (devices[k].kanaltyp[address-devices[k].Startaddress]='b') or
-                  (devices[k].kanaltyp[address-devices[k].Startaddress]='a') or
-                  (devices[k].kanaltyp[address-devices[k].Startaddress]='w') or
-                  (devices[k].kanaltyp[address-devices[k].Startaddress]='uv') or
-                  (devices[k].kanaltyp[address-devices[k].Startaddress]='c') or
-                  (devices[k].kanaltyp[address-devices[k].Startaddress]='m') or
-                  (devices[k].kanaltyp[address-devices[k].Startaddress]='y')) then
-                begin
-                  // falls aktueller Kanal R,G,B,A,W, UV, C, M, Y
-                  virtualdimmerfaktor:=(geraetesteuerung.get_channel(devices[k].ID, 'DIMMER')/maxres)*((maxres-masterform.dimmermaster.position)/maxres);
-                  startvalue_Calibrated:=round(maxres-(virtualdimmerfaktor*(maxres-startvalue)));
-                  endvalue_Calibrated:=round(maxres-(virtualdimmerfaktor*(maxres-endvalue)));
-                  useCalibrationValue:=true;
-                end;
-                if (devices[k].kanaltyp[address-devices[k].Startaddress]='dimmer') then
-                begin
-                  // R,G,B,A,W,UV aktualisieren
-                  geraetesteuerung.set_channel(devices[k].ID, 'r', -1, geraetesteuerung.get_channel(devices[k].ID, 'r'), 0);
-                  geraetesteuerung.set_channel(devices[k].ID, 'g', -1, geraetesteuerung.get_channel(devices[k].ID, 'g'), 0);
-                  geraetesteuerung.set_channel(devices[k].ID, 'b', -1, geraetesteuerung.get_channel(devices[k].ID, 'b'), 0);
-                  geraetesteuerung.set_channel(devices[k].ID, 'a', -1, geraetesteuerung.get_channel(devices[k].ID, 'a'), 0);
-                  geraetesteuerung.set_channel(devices[k].ID, 'w', -1, geraetesteuerung.get_channel(devices[k].ID, 'w'), 0);
-                  geraetesteuerung.set_channel(devices[k].ID, 'uv', -1, geraetesteuerung.get_channel(devices[k].ID, 'uv'), 0);
-                  geraetesteuerung.set_channel(devices[k].ID, 'c', -1, geraetesteuerung.get_channel(devices[k].ID, 'c'), 0);
-                  geraetesteuerung.set_channel(devices[k].ID, 'm', -1, geraetesteuerung.get_channel(devices[k].ID, 'm'), 0);
-                  geraetesteuerung.set_channel(devices[k].ID, 'y', -1, geraetesteuerung.get_channel(devices[k].ID, 'y'), 0);
-                end;
-              end;
-            end;
-          end;
-        end;
-
-        DMXOutPackets:=DMXOutPackets+1;
-
-        for i:=0 to length(OutputPlugins)-1 do
-        begin
-  	      if OutputPlugins[i].IsActive and (@OutputPlugins[i].SendData<>nil) and (not (OutputPlugins[i].IsSending)) and
-            (address>=OutputPlugins[i].Startaddress) and (address<=OutputPlugins[i].Stopaddress) and
-            ((address-OutputPlugins[i].Startaddress+1)>=1) and ((address-OutputPlugins[i].Startaddress+1)<=8192) then
-          begin
-            if useCalibrationValue then
-              OutputPlugins[i].SendData(address-OutputPlugins[i].Startaddress+1,startvalue_Calibrated,endvalue_Calibrated,fadetime,@newname)
-            else
-              OutputPlugins[i].SendData(address-OutputPlugins[i].Startaddress+1,FilterWithDimmcurve(address,startvalue),FilterWithDimmcurve(address,endvalue),fadetime,@newname);
-          end;
-        end;
-      end;
+      AnnounceFade(address, startvalue, endvalue, fadetime);
 
       if fadetime>0 then
       begin
+        GetFineChannel(address, IsPanTiltChannel, FineChannel);
         // Neues DimmerChannel-Objekt erstellen und dem Dimmerkernel übergeben
-        new(pDimmerChannel);
-        pDimmerChannel.ChannelType:=0;
-        pDimmerChannel.channel:=address;
-        pDimmerChannel.channel_delay := 0;
-//        pDimmerChannel.channel_steps := (abs(startvalue-endvalue)+1)*256;
-        pDimmerChannel.channel_increase:=0;
-        pDimmerChannel.SetStartvalue:=SetStartvalue;
-        pDimmerChannel.channel_startvalue := startvalue;
-        pDimmerChannel.channel_endvalue := endvalue;
-        pDimmerChannel.channel_fadetime := fadetime;
-        pDimmerChannel.DeleteChannel:=false;
-        pDimmerChannel.DontSetValues:=false;
-        pDimmerChannel.IsDelayedChan:=false;
-        pDimmerChannel.IsPanTiltChannel:=IsPanTiltChannel;
-        pDimmerChannel.FineChannel:=FineChannel;
-        pDimmerChannel.FadeDirection:=0;
-        channel_value[address]:=startvalue;
-
-        setlength(DimmerKernelChannelArray,length(DimmerKernelChannelArray)+1);
-        DimmerKernelChannelArray[length(DimmerKernelChannelArray)-1]:=pDimmerChannel;
+        Job:=Engine.NewJob(jtChannel);
+        Job.channel:=address;
+        Job.SetStartvalue:=SetStartvalue;
+        Job.channel_startvalue:=startvalue;
+        Job.channel_endvalue:=endvalue;
+        Job.channel_fadetime:=fadetime;
+        Job.IsPanTiltChannel:=IsPanTiltChannel;
+        Job.FineChannel:=FineChannel;
+        Engine.AddFade(Job);
       end;
     end else
     begin
+      // Nach Ablauf der Verzögerung startet der Kernel den Dimmvorgang selbst und benötigt dafür alle Angaben
+      GetFineChannel(address, IsPanTiltChannel, FineChannel);
       // Neues DimmerChannel-Objekt erstellen und der Warteschleife im Dimmerkernel übergeben
-      new(pDimmerChannel);
-      pDimmerChannel.ChannelType:=0;
-      pDimmerChannel.channel:=address;
-      pDimmerChannel.channel_delay := delay;
-//      pDimmerChannel.channel_steps := (abs(startvalue-endvalue)+1)*256;
-      pDimmerChannel.channel_increase:=0;
-      pDimmerChannel.SetStartvalue:=SetStartvalue;
-      pDimmerChannel.channel_startvalue := startvalue;
-      pDimmerChannel.channel_endvalue := endvalue;
-      pDimmerChannel.channel_fadetime := fadetime;
-      pDimmerChannel.DeleteChannel:=false;
-      pDimmerChannel.DontSetValues:=false;
-      pDimmerChannel.IsDelayedChan:=(Delay>0);
-      pDimmerChannel.IsPanTiltChannel:=IsPanTiltChannel;
-      pDimmerChannel.FineChannel:=FineChannel;
-      pDimmerChannel.FadeDirection:=0;
-
-      setlength(DimmerKernelChannelArray,length(DimmerKernelChannelArray)+1);
-      DimmerKernelChannelArray[length(DimmerKernelChannelArray)-1]:=pDimmerChannel;
+      Job:=Engine.NewJob(jtChannel);
+      Job.channel:=address;
+      Job.channel_delay:=delay;
+      Job.SetStartvalue:=SetStartvalue;
+      Job.channel_startvalue:=startvalue;
+      Job.channel_endvalue:=endvalue;
+      Job.channel_fadetime:=fadetime;
+      Job.IsDelayedChan:=true;
+      Job.IsPanTiltChannel:=IsPanTiltChannel;
+      Job.FineChannel:=FineChannel;
+      Engine.AddJob(Job);
     end;
   end;
 end;
 
 procedure TMainform.SendMSG(MSG:Byte; Data1, Data2:Variant);
 var
-	i,j,k,m,tempvalue:integer;
+	i,j,k,Entry:integer;
+  Address,ChannelValue,FilteredValue:integer;
+  Kind:byte;
   useCalibrationValue:boolean;
   panchan,tiltchan, panfinechan, tiltfinechan, Value:integer;
   valuex,valuey, P01x,P01y, Px, Py:single;
@@ -2957,10 +2949,10 @@ begin
 
   DimmerkernelChanges:=DimmerkernelChanges+1;
 
-  panchan:=0;
-  tiltchan:=0;
   useCalibrationValue:=false;
   Value:=0;
+  Address:=0;
+  FilteredValue:=0;
 
   // Werte an Plugin-DLLs senden
   for i:=0 to length(ProgramPlugins)-1 do
@@ -2976,6 +2968,12 @@ begin
 
   if (MSG=MSG_ACTUALCHANNELVALUE) then
   begin
+    // Nur einmal aus den (langsamen) Varianten auslesen
+    Address:=Integer(Data1);
+    ChannelValue:=Integer(Data2);
+    if (Address<1) or (Address>chan) then exit;
+    FilteredValue:=FilterWithDimmcurve(Address, ChannelValue);
+
     DMXOutPackets:=DMXOutPackets+1;
 
     // Werte selektierter Kanäle an MIDI-Controller senden
@@ -2987,12 +2985,12 @@ begin
       for j:=0 to length(DDFWindows)-1 do
       begin
         if not DDFWindows[j].dontrefreshDDFWindow then
-          DDFWindows[j].refreshchannel[Integer(Data1)]:=true;
+          DDFWindows[j].refreshchannel[Address]:=true;
         DDFWindows[j].dontrefreshDDFWindow:=false;
       end;
       // DeviceScene-Fenster aktualisieren
       if not DDFWindowDeviceScene.dontrefreshDDFWindow then
-        DDFWindowDeviceScene.refreshchannel[Integer(Data1)]:=true;
+        DDFWindowDeviceScene.refreshchannel[Address]:=true;
       DDFWindowDeviceScene.dontrefreshDDFWindow:=false;
     end;
 
@@ -3000,74 +2998,45 @@ begin
     begin
       // bilineare Interpolation durchführen k,l,m,valuex,valuey
       useCalibrationValue:=false;
-      for k:=0 to length(devices)-1 do
+      Entry:=FindDeviceEntry(Address);
+      while Entry>=0 do
       begin
-        if not (devices[k].hasDimmer or devices[k].hasRGB or devices[k].hasCMY or devices[k].hasPANTILT) then continue;
+        k:=DeviceMap.Entries[Entry].Device;
+        Kind:=DeviceMap.Entries[Entry].Kind;
+        Entry:=DeviceMap.Entries[Entry].Next;
 
-        tempvalue:=Integer(Data1)-devices[k].Startaddress;
-        if (tempvalue>=0) and (tempvalue<length(devices[k].kanaltyp)) then
+        // nur das erste passende Gerät wird berücksichtigt
+        if devices[k].hasDimmer or devices[k].hasRGB or devices[k].hasCMY or devices[k].hasPANTILT then
         begin
           // Filterfunktionen für Pan, Tilt, Dimmer und Farbkanäle RGBA
           // !! Achtung weitere Filterfunktion findet in der Funktion .senddata statt!!
-          if (devices[k].kanaltyp[tempvalue]='dimmer') or (devices[k].kanaltyp[tempvalue]='r') or
-           (devices[k].kanaltyp[tempvalue]='g') or (devices[k].kanaltyp[tempvalue]='b') or
-           (devices[k].kanaltyp[tempvalue]='a') or (devices[k].kanaltyp[tempvalue]='w') or
-           (devices[k].kanaltyp[tempvalue]='uv') or (devices[k].kanaltyp[tempvalue]='c') or
-           (devices[k].kanaltyp[tempvalue]='m') or (devices[k].kanaltyp[tempvalue]='y') then
+          if Kind in [ckDimmer, ckColor] then
           begin
             // Gerät benutzt auf aktuellem Kanal DIMMER, R,G,B,A,UV,C,M,Y
 
             // falls aktueller Kanal DIMMER oder R, G, B, A, UV, C, M, Y
-            Value:=round(((maxres-masterform.dimmermaster.position)/maxres)*FilterWithDimmcurve(Data1,Data2));
+            Value:=round(((maxres-masterform.dimmermaster.position)/maxres)*FilteredValue);
             useCalibrationValue:=true;
 
             if devices[k].hasVirtualRGBAWDimmer then
             begin
-              if ((devices[k].kanaltyp[tempvalue]='r') or
-                (devices[k].kanaltyp[tempvalue]='g') or
-                (devices[k].kanaltyp[tempvalue]='b') or
-                (devices[k].kanaltyp[tempvalue]='a') or
-                (devices[k].kanaltyp[tempvalue]='w') or
-                (devices[k].kanaltyp[tempvalue]='uv') or
-                (devices[k].kanaltyp[tempvalue]='c') or
-                (devices[k].kanaltyp[tempvalue]='m') or
-                (devices[k].kanaltyp[tempvalue]='y')) then
+              if Kind=ckColor then
               begin
                 // falls aktueller Kanal R,G,B,A,W, UV, C,M,Y und aktivierter VirtualDimmer, dann diesen berechnen
                 virtualdimmerfaktor:=(geraetesteuerung.get_channel(devices[k].ID, 'DIMMER')/255)*((maxres-masterform.dimmermaster.position)/maxres);
-                Value:=round(virtualdimmerfaktor*Integer(Data2));
+                Value:=round(virtualdimmerfaktor*ChannelValue);
               end;
-              if (devices[k].kanaltyp[tempvalue]='dimmer') then
-              begin
-                // R,G,B,A,W,UV,C,M,Y aktualisieren
-                geraetesteuerung.set_channel(devices[k].ID, 'r', -1, geraetesteuerung.get_channel(devices[k].ID, 'r'), 0);
-                geraetesteuerung.set_channel(devices[k].ID, 'g', -1, geraetesteuerung.get_channel(devices[k].ID, 'g'), 0);
-                geraetesteuerung.set_channel(devices[k].ID, 'b', -1, geraetesteuerung.get_channel(devices[k].ID, 'b'), 0);
-                geraetesteuerung.set_channel(devices[k].ID, 'a', -1, geraetesteuerung.get_channel(devices[k].ID, 'a'), 0);
-                geraetesteuerung.set_channel(devices[k].ID, 'w', -1, geraetesteuerung.get_channel(devices[k].ID, 'w'), 0);
-                geraetesteuerung.set_channel(devices[k].ID, 'uv', -1, geraetesteuerung.get_channel(devices[k].ID, 'uv'), 0);
-                geraetesteuerung.set_channel(devices[k].ID, 'c', -1, geraetesteuerung.get_channel(devices[k].ID, 'c'), 0);
-                geraetesteuerung.set_channel(devices[k].ID, 'm', -1, geraetesteuerung.get_channel(devices[k].ID, 'm'), 0);
-                geraetesteuerung.set_channel(devices[k].ID, 'y', -1, geraetesteuerung.get_channel(devices[k].ID, 'y'), 0);
-              end;
+              if Kind=ckDimmer then
+                RefreshVirtualDimmerColors(k);
             end;
-          end else if ((devices[k].kanaltyp[tempvalue]='pan') or (devices[k].kanaltyp[tempvalue]='panfine') or (devices[k].kanaltyp[tempvalue]='tilt') or (devices[k].kanaltyp[tempvalue]='tiltfine')) then
+          end else if Kind in [ckPan, ckPanFine, ckTilt, ckTiltFine] then
           begin
             // Gerät nutzt bei aktuellem Kanal PAN(fine) oder TILT(fine)
             // finde Kanäle für PAN, PANFINE, TILT und TILTFINE
-            panfinechan:=-1;
-            tiltfinechan:=-1;
-            for m:=0 to devices[k].MaxChan-1 do
-            begin
-              if (lowercase(devices[k].kanaltyp[m])='pan') then
-                panchan:=m;
-              if (lowercase(devices[k].kanaltyp[m])='tilt') then
-                tiltchan:=m;
-              if (lowercase(devices[k].kanaltyp[m])='panfine') then
-                panfinechan:=m;
-              if (lowercase(devices[k].kanaltyp[m])='tiltfine') then
-                tiltfinechan:=m;
-            end;
+            panchan:=max(0, DeviceMap.Devices[k].Pan);
+            tiltchan:=max(0, DeviceMap.Devices[k].Tilt);
+            panfinechan:=DeviceMap.Devices[k].PanFine;
+            tiltfinechan:=DeviceMap.Devices[k].TiltFine;
 
             if (panfinechan>-1) and (tiltfinechan>-1) then
             begin
@@ -3099,28 +3068,28 @@ begin
 
             if not devices[k].invertpan then
             begin
-              if (lowercase(devices[k].kanaltyp[tempvalue])='pan') then
+              if Kind=ckPan then
                 Value:=trunc(valuex);
-              if (lowercase(devices[k].kanaltyp[tempvalue])='panfine') then
+              if Kind=ckPanFine then
                 Value:=trunc(frac(valuex)*(maxres+1));
             end else
             begin
-              if (lowercase(devices[k].kanaltyp[tempvalue])='pan') then
+              if Kind=ckPan then
                 Value:=maxres-trunc(valuex);
-              if (lowercase(devices[k].kanaltyp[tempvalue])='panfine') then
+              if Kind=ckPanFine then
                 Value:=maxres-trunc(frac(valuex)*(maxres+1));
             end;
             if not devices[k].inverttilt then
             begin
-              if (lowercase(devices[k].kanaltyp[tempvalue])='tilt') then
+              if Kind=ckTilt then
                 Value:=trunc(valuey);
-              if (lowercase(devices[k].kanaltyp[tempvalue])='tiltfine') then
+              if Kind=ckTiltFine then
                 Value:=trunc(frac(valuey)*(maxres+1));
             end else
             begin
-              if (lowercase(devices[k].kanaltyp[tempvalue])='tilt') then
+              if Kind=ckTilt then
                 Value:=maxres-trunc(valuey);
-              if (lowercase(devices[k].kanaltyp[tempvalue])='tiltfine') then
+              if Kind=ckTiltFine then
                 Value:=maxres-trunc(frac(valuey)*(maxres+1));
             end;
 
@@ -3134,11 +3103,11 @@ begin
     // Softpatch anwenden
     for i:=0 to length(softpatch)-1 do
     begin
-      if softpatch[i].Channel=Data1 then
+      if softpatch[i].Channel=Address then
       begin
         for j:=0 to length(softpatch[i].RouteToInputChan)-1 do
         begin
-          CallbackGetDLLValueEvent(softpatch[i].RouteToInputChan[j],FilterWithDimmcurve(Data1,Data2));
+          CallbackGetDLLValueEvent(softpatch[i].RouteToInputChan[j],FilteredValue);
         end;
       end;
     end;
@@ -3146,17 +3115,17 @@ begin
 
   // WORKAROUND FOR MEVP
   // Daten an 3D Visualizer senden
-  if (MSG=MSG_ACTUALCHANNELVALUE) and (MEVPDLL<>0) and (@DasMevWriteDmx<>nil) and (Data1<=2048) then
+  if (MSG=MSG_ACTUALCHANNELVALUE) and (MEVPDLL<>0) and (@DasMevWriteDmx<>nil) and (Address<=2048) then
   begin
-    case ((Data1-1) div 512) of
+    case ((Address-1) div 512) of
       0:
       begin
         if useCalibrationValue then
         begin
-          MEVPDLLDMXARRAY0[Integer(Data1-1)]:=Value;
+          MEVPDLLDMXARRAY0[Address-1]:=Value;
         end else
         begin
-          MEVPDLLDMXARRAY0[Integer(Data1-1)]:=FilterWithDimmcurve(Data1,Data2);
+          MEVPDLLDMXARRAY0[Address-1]:=FilteredValue;
         end;
 
         DasMevWriteDmx(0, @MEVPDLLDMXARRAY0);
@@ -3165,10 +3134,10 @@ begin
       begin
         if useCalibrationValue then
         begin
-          MEVPDLLDMXARRAY1[Integer(Data1-1-512)]:=Value;
+          MEVPDLLDMXARRAY1[Address-1-512]:=Value;
         end else
         begin
-          MEVPDLLDMXARRAY1[Integer(Data1-1-512)]:=FilterWithDimmcurve(Data1,Data2);
+          MEVPDLLDMXARRAY1[Address-1-512]:=FilteredValue;
         end;
 
         DasMevWriteDmx(1, @MEVPDLLDMXARRAY1);
@@ -3177,10 +3146,10 @@ begin
       begin
         if useCalibrationValue then
         begin
-          MEVPDLLDMXARRAY2[Integer(Data1-1-1024)]:=Value;
+          MEVPDLLDMXARRAY2[Address-1-1024]:=Value;
         end else
         begin
-          MEVPDLLDMXARRAY2[Integer(Data1-1-1024)]:=FilterWithDimmcurve(Data1,Data2);
+          MEVPDLLDMXARRAY2[Address-1-1024]:=FilteredValue;
         end;
 
         DasMevWriteDmx(2, @MEVPDLLDMXARRAY2);
@@ -3189,10 +3158,10 @@ begin
       begin
         if useCalibrationValue then
         begin
-          MEVPDLLDMXARRAY3[Integer(Data1-1-1536)]:=Value;
+          MEVPDLLDMXARRAY3[Address-1-1536]:=Value;
         end else
         begin
-          MEVPDLLDMXARRAY3[Integer(Data1-1-1536)]:=FilterWithDimmcurve(Data1,Data2);
+          MEVPDLLDMXARRAY3[Address-1-1536]:=FilteredValue;
         end;
 
         DasMevWriteDmx(3, @MEVPDLLDMXARRAY3);
@@ -3232,15 +3201,15 @@ begin
       case MSG of
         MSG_ACTUALCHANNELVALUE:
         begin
-          if (Integer(Data1)>=OutputPlugins[i].Startaddress) and (Integer(Data1)<=OutputPlugins[i].Stopaddress) and
-            ((Integer(Data1)-OutputPlugins[i].Startaddress+1)>=1) and ((Integer(Data1)-OutputPlugins[i].Startaddress+1)<=8192) then
+          if (Address>=OutputPlugins[i].Startaddress) and (Address<=OutputPlugins[i].Stopaddress) and
+            ((Address-OutputPlugins[i].Startaddress+1)>=1) and ((Address-OutputPlugins[i].Startaddress+1)<=8192) then
           begin
             if useCalibrationValue then
             begin
-              OutputPlugins[i].SendMessage(MSG, Data1-OutputPlugins[i].Startaddress+1, Value);
+              OutputPlugins[i].SendMessage(MSG, Address-OutputPlugins[i].Startaddress+1, Value);
             end else
             begin
-              OutputPlugins[i].SendMessage(MSG, Data1-OutputPlugins[i].Startaddress+1, FilterWithDimmcurve(Data1,Data2));
+              OutputPlugins[i].SendMessage(MSG, Address-OutputPlugins[i].Startaddress+1, FilteredValue);
             end;
           end;
         end else
@@ -3325,6 +3294,7 @@ begin
 
   // Timer beenden
   DebugAdd('SHUTDOWN: Closing Timers...');
+  Engine.StopThread;
   AutoFader.Enabled:=false;
   BewegungsszenenTimer.Enabled:=false;
   audioeffektplayerform.audioeffekttimer.Enabled:=false;
@@ -3959,6 +3929,7 @@ begin
   projektspeicheranzahl:='0';
 
   pcdimmerresetting:=true;
+  Engine.Paused:=true;
 
 	// Alle Plugins resetten
 	SendMSG(MSG_NEW,0,0);
@@ -4046,6 +4017,7 @@ begin
   setlength(Kompositionsszenen,0);
   setlength(effektsequenzereffekte,0);
   setlength(Devices,0);
+  mainform.InvalidateDeviceMap;
   setlength(DeviceSelected,0);
   setlength(Devicepresets,0);
   setlength(DeviceGroups,0);
@@ -4179,6 +4151,7 @@ begin
   ShortCutChecker.Enabled:=true;
 
   pcdimmerresetting:=false;
+  Engine.Paused:=false;
 
   // MidiEvent Form zurücksetzen
   midieventfrm.MIDIGrid.RowCount:=2;
@@ -6122,7 +6095,12 @@ begin
     FileStream.ReadBuffer(projektspeicheranzahl,256);
     projektprogrammversionint:=strtoint(projektprogrammversion);
 
-    setlength(data.ch,lastchan+1);
+    Engine.Lock;
+    try
+      setlength(data.ch,lastchan+1);
+    finally
+      Engine.Unlock;
+    end;
     setlength(data.names,lastchan+1);
     setlength(data.sdirect,lastchan+1);
     setlength(data.combine,lastchan+1);
@@ -6400,7 +6378,12 @@ begin
   end;
 
       Filestream.ReadBuffer(Count,sizeof(Count));
-      setlength(data.ch,Count);
+      Engine.Lock;
+      try
+        setlength(data.ch,Count);
+      finally
+        Engine.Unlock;
+      end;
       for i:=0 to Count-1 do
         Filestream.ReadBuffer(data.ch[i],sizeof(data.ch[i]));
       Filestream.ReadBuffer(Count,sizeof(Count));
@@ -7291,6 +7274,7 @@ begin
      	  Filestream.ReadBuffer(mainform.Devices[i].KanalMinValue[j],sizeof(mainform.Devices[i].KanalMinValue[j]));
      	  Filestream.ReadBuffer(mainform.Devices[i].KanalMaxValue[j],sizeof(mainform.Devices[i].KanalMaxValue[j]));
      	  Filestream.ReadBuffer(mainform.Devices[i].kanaltyp[j],sizeof(mainform.Devices[i].kanaltyp[j]));
+     	  mainform.InvalidateDeviceMap;
      	  Filestream.ReadBuffer(mainform.Devices[i].kanalname[j],sizeof(mainform.Devices[i].kanalname[j]));
         if projektprogrammversionint>=403 then
        	  Filestream.ReadBuffer(mainform.Devices[i].kanalfade[j],sizeof(mainform.Devices[i].kanalfade[j]));
@@ -10076,7 +10060,12 @@ begin
 
 // Werte aus Optionendialog lesen
   lastchan:=Optionenbox.lastchan.Position;
-  setlength(data.ch,lastchan+1);
+  Engine.Lock;
+  try
+    setlength(data.ch,lastchan+1);
+  finally
+    Engine.Unlock;
+  end;
   setlength(data.names,lastchan+1);
   setlength(data.sdirect,lastchan+1);
   setlength(data.combine,lastchan+1);
@@ -10240,12 +10229,18 @@ begin
 end;
 
 procedure TMainform.brightness_barChange(Sender: TObject);
+var
+  brightness:integer;
 begin
-  brightnessEditRibbon.Hint:=_('Bildschirmhelligkeit: ')+inttostr(round(((strtoint(brightnesseditribbon.text))/255)*100))+'%';
+  // Während der Eingabe kann das Feld leer oder unvollständig sein
+  brightness:=StrToIntDef(brightnesseditribbon.text, -1);
+  if (brightness<0) or (brightness>255) then exit;
+
+  brightnessEditRibbon.Hint:=_('Bildschirmhelligkeit: ')+inttostr(round((brightness/255)*100))+'%';
   if blenddown.Showing then
-    blenddown.AlphaBlendValue:=255-strtoint(brightnesseditribbon.text)
+    blenddown.AlphaBlendValue:=255-brightness
   else
-    blenddown.endalphablendvalue:=255-strtoint(brightnesseditribbon.text);
+    blenddown.endalphablendvalue:=255-brightness;
 end;
 
 procedure TMainform.brightness_barContextPopup(Sender: TObject;
@@ -10850,547 +10845,419 @@ begin
   Result := qwTime / qwTicksPerSec;
 end;
 
-// Hier kommt der Dimmerkernel
+// Hier kommt der Dimmerkernel (Berechnung siehe DimmerEngine.pas)
+// Die Lichtkanäle berechnet der Thread der Engine. Hier werden dessen Änderungen abgeholt und an Plugins und Fenster
+// verteilt sowie Audio und Befehle überblendet.
 procedure ExecuteDimmerkernelEvent;
 var
-  i,j,k,tempvalue,tempvalue1,tempvalue2:integer;
-  actualvalue,startvalue,endvalue,inkrement:integer;
-  volume:single;
-  dTime1, dTime2: Double;
+  dTime1: Double;
 begin
+  mainform.Engine.Resolution:=mainform.DimmerkernelResolution;
   if mainform.pcdimmerresetting then exit;
 
-  with mainform do
+  dTime1:=GetTime();
+  mainform.ProcessEngineChanges;
+  mainform.UIEngine.Tick(mainform.DimmerkernelResolution);
+  mainform.KernelLaufzeit:=GetTime()-dTime1+mainform.Engine.TickTime;
+end;
+
+procedure TMainform.CreateEngine;
+begin
+  Engine:=TDimmerEngine.Create;
+  Engine.Resolution:=DimmerkernelResolution;
+  Engine.ChannelValue:=@channel_value;
+  Engine.ChannelEndvalue:=@channel_endvalue;
+  Engine.ChannelDimmcurve:=@channel_dimmcurve;
+  Engine.ChannelMinValue:=@channel_minvalue;
+  Engine.ChannelMaxValue:=@channel_maxvalue;
+  Engine.ChannelValueHighres:=@channel_value_highresolution;
+  Engine.OutputData:=@data.ch;
+
+  UIEngine:=TDimmerEngine.Create;
+  UIEngine.OnAudioJob:=EngineAudioJob;
+  UIEngine.OnCommandJob:=EngineCommandJob;
+
+  DeviceMap:=TDeviceMap.Create;
+end;
+
+// Prüfsumme über alle Daten, aus denen die Kanaltabelle aufgebaut wird
+function TMainform.GetDeviceMapSignature:Cardinal;
+var
+  i,k,l:integer;
+begin
+  Result:=length(devices);
+  for i:=0 to length(devices)-1 do
   begin
-//    dTime1:=0;
-//    if MeasureKernelLaufzeit then
+    l:=length(devices[i].kanaltyp);
+    Result:=Result*31+devices[i].Startaddress;
+    Result:=Result*31+Cardinal(l);
+    for k:=0 to l-1 do
     begin
-      dTime1 := GetTime();
+      Result:=Result*31+Cardinal(length(devices[i].kanaltyp[k]));
+      if length(devices[i].kanaltyp[k])>0 then
+        Result:=(Result*31+ord(devices[i].kanaltyp[k][1]))*31+ord(devices[i].kanaltyp[k][length(devices[i].kanaltyp[k])]);
     end;
+  end;
+end;
 
-    if length(DimmerKernelChannelArray)>0 then
-    for i:=length(DimmerKernelChannelArray)-1 downto 0 do
-    if i<length(DimmerKernelChannelArray) then
+procedure TMainform.InvalidateDeviceMap;
+begin
+  DeviceMapValid:=false;
+end;
+
+// Liefert den ersten Eintrag in DeviceMap.Entries für einen Kanal oder -1, falls kein Gerät diesen Kanal verwendet
+function TMainform.FindDeviceEntry(Address:integer):integer;
+var
+  i,k:integer;
+  Signature:Cardinal;
+begin
+  // Zur Sicherheit gelegentlich prüfen, ob die Geräte ohne Aufruf von InvalidateDeviceMap verändert wurden
+  if DeviceMapValid and (GetTickCount-DeviceMapChecked>=50) then
+  begin
+    if GetDeviceMapSignature<>DeviceMapSignature then
+      DeviceMapValid:=false;
+    DeviceMapChecked:=GetTickCount;
+  end;
+
+  // Die Tabelle darf niemals auf nicht (mehr) vorhandene Geräte zeigen
+  if DeviceMapValid and (length(DeviceMap.Devices)<>length(devices)) then
+    DeviceMapValid:=false;
+
+  if not DeviceMapValid then
+  begin
+    Signature:=GetDeviceMapSignature;
+    DeviceMap.Clear(length(devices));
+    for i:=0 to length(devices)-1 do
+      for k:=0 to length(devices[i].kanaltyp)-1 do
+        DeviceMap.AddChannel(i, devices[i].Startaddress, k, devices[i].kanaltyp[k]);
+    DeviceMapSignature:=Signature;
+    DeviceMapChecked:=GetTickCount;
+    DeviceMapValid:=true;
+  end;
+
+  Result:=DeviceMap.First(Address);
+end;
+
+// Gibt nach einer Änderung des Dimmerkanals die Farbkanäle eines Gerätes mit virtuellem Dimmer neu aus.
+// Die Kanalwerte selbst ändern sich dabei nicht. Daher nicht über Senddata, denn das würde laufende Farbüberblendungen abbrechen.
+procedure TMainform.RefreshVirtualDimmerColors(Device:integer);
+var
+  i, Address:integer;
+  Offsets:array[0..8] of integer;
+begin
+  // Überlappen sich Geräte mit virtuellem Dimmer gegenseitig, würden sie sich endlos gegenseitig aufrufen
+  if DeviceMap.Devices[Device].Refreshing then exit;
+
+  for i:=0 to 8 do
+  begin
+    Offsets[i]:=DeviceMap.Devices[Device].Colors[i];
+    if Offsets[i]>=0 then
+      Offsets[i]:=Offsets[i]+devices[Device].Startaddress;
+  end;
+
+  DeviceMap.Devices[Device].Refreshing:=true;
+  try
+    for i:=0 to 8 do
     begin
-      pDimmerKernelChannel:=DimmerKernelChannelArray[i];
-      if pDimmerKernelChannel<>nil then
-      if not (pDimmerKernelChannel.DeleteChannel) then
-      begin
-        if (pDimmerKernelChannel.channel_delay>0) then
-        begin
-          // Delay noch vorhanden, also um einen Punkt dekrementieren
-          if (pDimmerKernelChannel.channel_delay<DimmerkernelResolution) then
-            pDimmerKernelChannel.channel_delay:=0
-          else
-            pDimmerKernelChannel.channel_delay:=pDimmerKernelChannel.channel_delay-DimmerkernelResolution;
-        end else
-        begin
-          // Delay ist um. Jetzt Paket verarbeiten
-          case pDimmerKernelChannel.ChannelType of
-            0: // Normaler Lichtkanal
-            begin
-              if not pDimmerKernelChannel.DontSetValues then
-              begin
-                // Kanal ist das erste Mal an der Reihe (nach Ablauf des Delay oder bei Delay=0)
-                pDimmerKernelChannel.DontSetValues:=true;
+      Address:=Offsets[i];
+      if (Address>=1) and (Address<=lastchan) then
+        SendMSG(MSG_ACTUALCHANNELVALUE, Address, maxres-data.ch[Address]);
+    end;
+  finally
+    // Die Tabelle kann zwischenzeitlich neu aufgebaut worden sein
+    if Device<length(DeviceMap.Devices) then
+      DeviceMap.Devices[Device].Refreshing:=false;
+  end;
+end;
 
-                // Zunächst alle anderen Dimmerkanäle mit gleicher Adresse zum Löschen freigeben, sofern sie bereits dimmen
-                for j:=length(DimmerKernelChannelArray)-1 downto 0 do
-                begin
-                  pDimmerKernelChannel2:=DimmerKernelChannelArray[j];
-                  if (pDimmerKernelChannel2.channel=pDimmerKernelChannel.channel) and not (pDimmerKernelChannel2=pDimmerKernelChannel) and not (pDimmerKernelChannel2.channel_delay>0) then
-                  begin
-                    // Delay ist vorbei, Kanal hat gleiche Adresse und ist nicht identisch mit gleich auszuführendem. Also kann gelöscht werden.
-                    channel_endvalue[pDimmerKernelChannel2.channel]:=channel_value[pDimmerKernelChannel2.channel];
-                    pDimmerKernelChannel2.DeleteChannel:=true;
-                  end;
-                end;
-                // Nun die neuen Dimmerwerte setzen
-                if pDimmerKernelChannel.IsPanTiltChannel and (pDimmerKernelChannel.FineChannel>0) then
-                  channel_value_highresolution[pDimmerKernelChannel.channel]:=channel_value[pDimmerKernelChannel.channel]*257+channel_value[pDimmerKernelChannel.FineChannel]
-                else
-                  channel_value_highresolution[pDimmerKernelChannel.channel]:=channel_value[pDimmerKernelChannel.channel]*257;
-                channel_endvalue[pDimmerKernelChannel.channel]:=pDimmerKernelChannel.channel_endvalue;
-                if pDimmerKernelChannel.IsPanTiltChannel and (pDimmerKernelChannel.FineChannel>0) then
-                  pDimmerKernelChannel.channel_steps := round(Abs((channel_value[pDimmerKernelChannel.channel]*257)+channel_value[pDimmerKernelChannel.FineChannel] - (pDimmerKernelChannel.channel_endvalue*257)))
-                else
-                  pDimmerKernelChannel.channel_steps := round(Abs((channel_value[pDimmerKernelChannel.channel]*257) - (pDimmerKernelChannel.channel_endvalue*257)));
+// Holt alle Änderungen ab, die der Dimmerkernel seit dem letzten Aufruf berechnet hat. Hat sich ein Kanal mehrfach geändert,
+// weil die Oberfläche beschäftigt war, so wird nur der aktuelle Wert ausgegeben.
+procedure TMainform.ProcessEngineChanges;
+var
+  i, Count, ch:integer;
+begin
+  // Plugins und Befehle können die Nachrichtenschleife und damit den Timer erneut aufrufen
+  if EngineChangesActive then exit;
 
-                if pDimmerKernelChannel.IsDelayedChan then
-                begin
-                  if pDimmerKernelChannel.SetStartvalue then
-                  begin
-                    Senddata(pDimmerKernelChannel.channel, maxres-pDimmerKernelChannel.channel_startvalue, maxres-pDimmerKernelChannel.channel_startvalue, 0, 0);
-                    Senddata(pDimmerKernelChannel.channel, maxres-pDimmerKernelChannel.channel_startvalue, maxres-pDimmerKernelChannel.channel_endvalue,pDimmerKernelChannel.channel_fadetime);
-                  end else
-                  begin
-                    pDimmerKernelChannel.channel_startvalue:=channel_value[pDimmerKernelChannel.channel];
-                    Senddata(pDimmerKernelChannel.channel,-1,maxres-pDimmerKernelChannel.channel_endvalue,pDimmerKernelChannel.channel_fadetime);
-                  end;
-
-                  // da in der oberen Zeile ein neues Dimmerkernelobjekt erstellt wird, kann dieses hier gelöscht werden
-                  pDimmerKernelChannel.DeleteChannel:=true;
-                end;
-              end;
-
-              if not pDimmerKernelChannel.DeleteChannel then
-              if (pDimmerKernelChannel.channel_fadetime=0) then
-              begin
-                // Fadetime=0
-                channel_value_highresolution[pDimmerKernelChannel.channel]:=pDimmerKernelChannel.channel_endvalue*257;
-                channel_value[pDimmerKernelChannel.channel]:=pDimmerKernelChannel.channel_endvalue;
-                channel_endvalue[pDimmerKernelChannel.channel]:=pDimmerKernelChannel.channel_endvalue;
-
-                data.ch[pDimmerKernelChannel.channel]:=maxres-channel_value[pDimmerKernelChannel.channel];
-
-                tempvalue1:=pDimmerKernelChannel.channel;
-                tempvalue2:=channel_value[pDimmerKernelChannel.channel];
-                SendMSG(MSG_ACTUALCHANNELVALUE,tempvalue1,tempvalue2);
-                pDimmerKernelChannel.DeleteChannel:=true;
-              end else if (pDimmerKernelChannel.channel_fadetime>0) then
-              begin
-                // Fadetime>0
-                if (trunc(channel_value_highresolution[pDimmerKernelChannel.channel]/257)<channel_endvalue[pDimmerKernelChannel.channel]) and ((pDimmerKernelChannel.FadeDirection=255) or (pDimmerKernelChannel.FadeDirection=0)) then
-                begin
-                  // Nach oben Dimmen
-                  pDimmerKernelChannel.FadeDirection:=255;
-                  channel_value_highresolution[pDimmerKernelChannel.channel]:=channel_value_highresolution[pDimmerKernelChannel.channel]+(pDimmerKernelChannel.channel_steps/(pDimmerKernelChannel.channel_fadetime div DimmerKernelResolution));//+1;
-                  if channel_value_highresolution[pDimmerKernelChannel.channel]>65535 then
-                    channel_value_highresolution[pDimmerKernelChannel.channel]:=65535;
-                  if channel_value_highresolution[pDimmerKernelChannel.channel]<0 then
-                    channel_value_highresolution[pDimmerKernelChannel.channel]:=0;
-                  actualvalue:=trunc(channel_value_highresolution[pDimmerKernelChannel.channel]/257);
-                  startvalue:=pDimmerKernelChannel.channel_startvalue;
-                  endvalue:=channel_endvalue[pDimmerKernelChannel.channel];
-                end else if (trunc(channel_value_highresolution[pDimmerKernelChannel.channel]/257)>channel_endvalue[pDimmerKernelChannel.channel]) and ((pDimmerKernelChannel.FadeDirection=128) or (pDimmerKernelChannel.FadeDirection=0)) then
-                begin
-                  // Nach unten Dimmen
-                  pDimmerKernelChannel.FadeDirection:=128;
-                  channel_value_highresolution[pDimmerKernelChannel.channel]:=channel_value_highresolution[pDimmerKernelChannel.channel]-(pDimmerKernelChannel.channel_steps/(pDimmerKernelChannel.channel_fadetime div DimmerKernelResolution));//-1;
-                  if channel_value_highresolution[pDimmerKernelChannel.channel]>65535 then
-                    channel_value_highresolution[pDimmerKernelChannel.channel]:=65535;
-                  if channel_value_highresolution[pDimmerKernelChannel.channel]<0 then
-                    channel_value_highresolution[pDimmerKernelChannel.channel]:=0;
-                  actualvalue:=trunc(channel_value_highresolution[pDimmerKernelChannel.channel]/257);
-                  startvalue:=channel_endvalue[pDimmerKernelChannel.channel];
-                  endvalue:=pDimmerKernelChannel.channel_startvalue;
-                end else
-                begin
-                  pDimmerKernelChannel.DeleteChannel:=true;
-                  if channel_value_highresolution[pDimmerKernelChannel.channel]>65535 then
-                    channel_value_highresolution[pDimmerKernelChannel.channel]:=65535;
-                  if channel_value_highresolution[pDimmerKernelChannel.channel]<0 then
-                    channel_value_highresolution[pDimmerKernelChannel.channel]:=0;
-                  actualvalue:=trunc(channel_value_highresolution[pDimmerKernelChannel.channel]/257);
-                  startvalue:=channel_endvalue[pDimmerKernelChannel.channel];
-                  endvalue:=pDimmerKernelChannel.channel_startvalue;
-                end;
-
-                //  Viertel-Sinus
-                //  sin((x/150)*(pi/2))*150+64-64*sin((x/150)*(pi/2))
-                //  sin((actualvalue/endvalue)*(pi/2))*endvalue+startvalue-startvalue*sin((actualvalue/endvalue)*(pi/2))
-                //  Viertel-Sinus Invertiert
-                //  (150-(sin(((150-x)/150)*(pi/2))*150))+(64-64*(1-(sin(((150-x)/150)*(pi/2)))));
-                //  (endvalue-(sin(((endvalue-actualvalue)/endvalue)*(pi/2))*endvalue))+(startvalue-startvalue*(1-(sin(((endvalue-actualvalue)/endvalue)*(pi/2)))));
-                //  Halber Cosinus
-                //  ((cos((( 150-x)/150)*pi)+1)/2)*150+64-64*((cos(((150-x)/150)*pi)+1)/2);
-                //  ((cos(((endvalue-actualvalue)/endvalue)*pi)+1)/2)*endvalue+startvalue-startvalue*((cos(((endvalue-actualvalue)/endvalue)*pi)+1)/2);
-                //  round((log2((255-value)/255)/-8)*255);
-                //  round((((power(100,(value/500))-1)/(value-1)*value)/9.5)*255);
-
-
-                // Dimmkurve anwenden
-                channel_value_highresolution_filtered:=channel_value_highresolution[pDimmerKernelChannel.channel];
-                case channel_dimmcurve[pDimmerKernelChannel.channel] of
-                  0: channel_value_highresolution_filtered:=channel_value_highresolution[pDimmerKernelChannel.channel];  // Linear
-                  1: if channel_value_highresolution[pDimmerKernelChannel.channel] < 32768 then channel_value_highresolution_filtered:=0 else channel_value_highresolution_filtered:=65535; // Schalten
-                  2: // Viertel-Sinus
-                  begin
-                    //  sin((x/150)*(pi/2))*150+64-64*sin((x/150)*(pi/2))
-                    //  sin((actualvalue/endvalue)*(pi/2))*endvalue+startvalue-startvalue*sin((actualvalue/endvalue)*(pi/2))
-                    actualvalue:=round(((actualvalue-startvalue)/(endvalue-startvalue))*maxres);
-                    channel_value_highresolution_filtered:=round((sin((actualvalue/maxres)*(pi/2))*endvalue+startvalue-startvalue*sin((actualvalue/maxres)*(pi/2)))*257);
-                  end;
-                  3: // Viertel-Sinus Invertiert
-                  begin
-                    //  150-(sin(((150-x)/150)*(pi/2))*150+64-64*sin(((150-x)/150)*(pi/2)))+64
-                    //  endvalue-(sin(((endvalue-actualvalue)/endvalue)*(pi/2))*endvalue+startvalue-startvalue*sin(((endvalue-actualvalue)/endvalue)*(pi/2)))+startvalue
-                    actualvalue:=round(((actualvalue-startvalue)/(endvalue-startvalue))*maxres);
-                    channel_value_highresolution_filtered:=round((endvalue-(sin(((maxres-actualvalue)/maxres)*(pi/2))*endvalue+startvalue-startvalue*sin(((maxres-actualvalue)/maxres)*(pi/2)))+startvalue)*257);
-                  end;
-                  4:
-                  begin
-                    //  ((cos(((maxres*256-x)/maxres*256)*pi)+1)/2)*150+64-64*((cos(((maxres*256-x)/maxres*256)*pi)+1)/2)
-                    //  ((cos(((maxres*256-actualvalue)/maxres*256)*pi)+1)/2)*endvalue+startvalue-startvalue*((cos(((maxres*256-actualvalue)/maxres*256)*pi)+1)/2)
-                    actualvalue:=round(((actualvalue-startvalue)/(endvalue-startvalue))*maxres);
-                    channel_value_highresolution_filtered:=round((((cos(((maxres-actualvalue)/maxres)*pi)+1)/2)*endvalue+startvalue-startvalue*((cos(((maxres-actualvalue)/maxres)*pi)+1)/2))*257); // Halber Cosinus
-                  end;
-                  5:
-                  begin
-                    actualvalue:=round(((actualvalue-startvalue)/(endvalue-startvalue))*maxres);
-                    channel_value_highresolution_filtered:=round((power(((cos(power(((maxres-actualvalue)/maxres),2)*pi)+1)/2),4)*endvalue+startvalue-startvalue*power(((cos(power(((maxres-actualvalue)/maxres),2)*pi)+1)/2),4))*257); // Gestauchter halber Cosinus
-                  end;
-                  6:
-                  begin
-                    //  (((x-127)/25.266)^3+127)
-                    //  (power(((actualvalue-127)/25.266),3)+127)
-                    actualvalue:=round(((actualvalue-startvalue)/(endvalue-startvalue))*maxres);
-                    channel_value_highresolution_filtered:=round(((power(((actualvalue-127)/25.266),3)+127)/maxres*endvalue+startvalue-startvalue*(power(((actualvalue-127)/25.266),3)+127)/maxres)*257);
-                  end;
-                  7:
-                  begin
-                    if (actualvalue>=0) and (actualvalue<51) then channel_value_highresolution_filtered:=0;
-                    if (actualvalue>=51) and (actualvalue<102) then channel_value_highresolution_filtered:=51*257;
-                    if (actualvalue>=102) and (actualvalue<153) then channel_value_highresolution_filtered:=102*257;
-                    if (actualvalue>=153) and (actualvalue<204) then channel_value_highresolution_filtered:=153*257;
-                    if (actualvalue>=204) and (actualvalue<maxres*256) then channel_value_highresolution_filtered:=204*257;
-                    if (actualvalue>=255) then channel_value_highresolution_filtered:=255*257;
-                  end;
-                  8:
-                  begin
-                    //  x+sin(x/4)*10;
-                    //  round(actualvalue+sin(actualvalue/4)*10)
-                    channel_value_highresolution_filtered:=round((actualvalue+sin(actualvalue/4)*10)*257);
-                  end;
-                  9:
-                  begin
-                    //  x+sin(x/4)*10;
-                    //  round(actualvalue+sin(actualvalue/4)*40)
-                    channel_value_highresolution_filtered:=round((actualvalue+sin(actualvalue/4)*40)*257);
-                  end;
-                  10:
-                  begin
-                    // y:=round((log2((255-x)/255)/-8)*255)
-                    if actualvalue=endvalue then
-                      channel_value_highresolution_filtered:=endvalue*257
-                    else
-                      channel_value_highresolution_filtered:=(log2(((endvalue-startvalue)-(actualvalue-startvalue))/(endvalue-startvalue))/-8)*(endvalue-startvalue)*257;
-                  end;
-                  11:
-                  begin
-                    // y:=round((((power(100,(x/500))-1)/(x-1)*x)/9.5)*255);      round(  (  (  (power(100,(x/500))-1)   /(x-1)*x)/9.5)*255)
-                    if actualvalue=endvalue then
-                      channel_value_highresolution_filtered:=endvalue*257
-                    else
-                    begin
-                      if (((actualvalue-startvalue)-1)=0) then
-                        channel_value_highresolution_filtered:=0
-                      else
-                        channel_value_highresolution_filtered:=(((power(100,((actualvalue-startvalue)/500))-1)/((actualvalue-startvalue)-1)*(actualvalue-startvalue))/9.5)*(endvalue-startvalue)*257;
-                    end;
-                  end;
-                end;
-
-                if channel_value_highresolution_filtered>65535 then channel_value_highresolution_filtered:=65535;
-                if channel_value_highresolution_filtered<0 then channel_value_highresolution_filtered:=0;
-
-                // Coarse-Kanal setzen
-                tempvalue1:=pDimmerKernelChannel.channel;
-                tempvalue2:=trunc(channel_value_highresolution_filtered/257);
-                if channel_value[tempvalue1]<>tempvalue2 then
-                begin
-                  channel_value[tempvalue1]:=tempvalue2;
-                  data.ch[tempvalue1]:=maxres-tempvalue2;
-                  SendMSG(MSG_ACTUALCHANNELVALUE,tempvalue1,tempvalue2);
-                end;
-
-                // Fine-Kanal, sofern vorhanden, setzen
-                if pDimmerKernelChannel.IsPanTiltChannel and (pDimmerKernelChannel.FineChannel>0) then
-                begin
-                  tempvalue1:=pDimmerKernelChannel.FineChannel;
-                  tempvalue2:=trunc(frac(channel_value_highresolution_filtered/257)*256);
-                  if channel_value[tempvalue1]<>tempvalue2 then
-                  begin
-                    channel_value[tempvalue1]:=tempvalue2;
-                    data.ch[tempvalue1]:=maxres-tempvalue2;
-                    SendMSG(MSG_ACTUALCHANNELVALUE,tempvalue1,tempvalue2);
-                  end;
-                end;
-              end else
-              begin
-                // nichts zu tun, da Schritte zwischen Ist- und Sollwert bereits =0
-                pDimmerKernelChannel.DeleteChannel:=true;
-              end;
-
-              if not pDimmerKernelChannel.DeleteChannel then
-              if channel_value_highresolution[pDimmerKernelChannel.channel]=channel_endvalue[pDimmerKernelChannel.channel] Then
-              begin
-                // DDF-Fenster aktualisieren
-                for j:=0 to length(DDFWindows)-1 do
-                  DDFWindows[j].refreshchannel[pDimmerKernelChannel.channel]:=true;
-                // DeviceScene-Fenster aktualisieren
-                if DDFWindowDeviceScene.Showing then
-                  DDFWindowDeviceScene.refreshchannel[pDimmerKernelChannel.channel]:=true;
-                // Gerätesteuerungsfenster aktualisieren
-                if geraetesteuerung.Showing then
-                  geraetesteuerung.refreshchannel[pDimmerKernelChannel.channel]:=true;
-
-                // Dimmerkanal löschen, da fertig gedimmt
-                pDimmerKernelChannel.DeleteChannel:=true;
-              end;
-            end;
-            1: // Audiodatei faden
-            begin
-              if not pDimmerKernelChannel.DontSetValues then
-              begin
-                // Kanal ist das erste Mal an der Reihe
-                pDimmerKernelChannel.DontSetValues:=true;
-
-                // Zunächst alle anderen Dimmerkanäle mit gleicher Adresse zum Löschen freigeben, sofern sie bereits dimmen
-                for j:=length(DimmerKernelChannelArray)-1 downto 0 do
-                begin
-                  pDimmerKernelChannel2:=DimmerKernelChannelArray[j];
-                  if (pDimmerKernelChannel2.Index=pDimmerKernelChannel.Index) and not (pDimmerKernelChannel2=pDimmerKernelChannel) and not (pDimmerKernelChannel2.channel_delay>0) then
-                  begin
-                    // Delay ist vorbei, Kanal hat gleiche Adresse und ist nicht identisch mit gleich auszuführendem. Also kann gelöscht werden.
-                    pDimmerKernelChannel2.DeleteChannel:=true;
-                  end;
-                end;
-              end else
-              begin
-                BASS_ChannelGetAttribute(AudioszenenCHAN[pDimmerKernelChannel.Index].MixerHandle, BASS_ATTRIB_VOL, volume);
-
-                if pDimmerKernelChannel.Start then
-                begin
-                  // Audiodatei soll gestartet werden
-                  if not (BASS_ChannelIsActive(AudioszenenCHAN[pDimmerKernelChannel.Index].MixerHandle)=BASS_ACTIVE_PLAYING) then
-                  begin
-                    BASS_ChannelPlay(AudioszenenCHAN[pDimmerKernelChannel.Index].MixerHandle, False);
-                    volume:=0;
-                    BASS_ChannelSetAttribute(AudioszenenCHAN[pDimmerKernelChannel.Index].MixerHandle, BASS_ATTRIB_VOL, volume);
-                  end;
-
-                  if (pDimmerKernelChannel.channel_steps>0) then
-                  begin
-                    // Einblenden
-                    if volume+(pDimmerKernelChannel.channel_steps/(65535/DimmerKernelResolution))<=1 then
-                      volume:=volume+(pDimmerKernelChannel.channel_steps/(65535/DimmerKernelResolution))
-                    else
-                      volume:=pDimmerKernelChannel.channel_endvalue/65535;
-                  end else
-                  begin
-                    volume:=pDimmerKernelChannel.channel_endvalue/65535;
-                  end;
-                  pDimmerKernelChannel.channel_increase:=round(volume*65535);
-                  BASS_ChannelSetAttribute(AudioszenenCHAN[pDimmerKernelChannel.Index].MixerHandle, BASS_ATTRIB_VOL, volume);
-
-                  // Wenn Endwert erreicht oder überschritten, dann DimmerKanal löschen
-                  if (volume>=(pDimmerKernelChannel.channel_endvalue/65535)) or (volume>=1) then
-                  begin
-                    pDimmerKernelChannel.DeleteChannel:=true;
-                  end;
-                end else
-                begin
-                  // Audiodatei soll beendet werden
-                  if (pDimmerKernelChannel.channel_steps>0) then
-                  begin
-                    // Ausblenden
-                    if volume-(pDimmerKernelChannel.channel_steps/(65535/DimmerKernelResolution))>=0 then
-                      volume:=volume-(pDimmerKernelChannel.channel_steps/(65535/DimmerKernelResolution))
-                    else
-                      volume:=0;
-                  end else
-                  begin
-                    volume:=0;
-                  end;
-                  pDimmerKernelChannel.channel_increase:=round(volume*65535);
-                  BASS_ChannelSetAttribute(AudioszenenCHAN[pDimmerKernelChannel.Index].MixerHandle, BASS_ATTRIB_VOL, volume);
-
-                  // Wenn Endwert erreicht oder unterschritten, dann Datei beenden und DimmerKanal löschen
-                  if (volume<=(pDimmerKernelChannel.channel_endvalue/65535)) or (volume<=0) then
-                  begin
-                    BASS_ChannelStop(AudioszenenCHAN[pDimmerKernelChannel.Index].MixerHandle);
-                    BASS_Mixer_ChannelRemove(AudioszenenCHAN[pDimmerKernelChannel.Index].StandardHandle);
-                    BASS_StreamFree(AudioszenenCHAN[pDimmerKernelChannel.Index].StandardHandle);
-                    BASS_StreamFree(AudioszenenCHAN[pDimmerKernelChannel.Index].MixerHandle);
-                    AudioszenenCHAN[pDimmerKernelChannel.Index].StandardHandle:=0;
-                    AudioszenenCHAN[pDimmerKernelChannel.Index].MixerHandle:=0;
-                    pDimmerKernelChannel.DeleteChannel:=true;
-                  end;
-                end;
-              end; // Ende von DontSetValues
-            end; // Ende von Audiodatei faden
-            2: // Szenenbefehl faden
-            begin
-              if not pDimmerKernelChannel.DontSetValues then
-              begin
-                // Kanal ist das erste Mal an der Reihe (nach Ablauf des Delay oder bei Delay=0)
-                pDimmerKernelChannel.DontSetValues:=true;
-
-{
-                // Zunächst alle anderen Dimmerkanäle mit gleicher Adresse zum Löschen freigeben, sofern sie bereits dimmen
-                for j:=length(DimmerKernelChannelArray)-1 downto 0 do
-                begin
-                  pDimmerKernelChannel2:=DimmerKernelChannelArray[j];
-                  if IsEqualGUID(pDimmerKernelChannel2.BefehlTyp, pDimmerKernelChannel.BefehlTyp) and not (pDimmerKernelChannel2=pDimmerKernelChannel) and not (pDimmerKernelChannel2.channel_delay>0) then
-                  begin
-                    // Delay ist vorbei, Kanal hat gleiche Adresse und ist nicht identisch mit gleich auszuführendem. Also kann gelöscht werden.
-                    pDimmerKernelChannel2.DeleteChannel:=true;
-                  end;
-                end;
-}
-                // Nun die neuen Dimmerwerte setzen
-                for j:=0 to length(mainform.Befehlssystem)-1 do
-                begin
-                  for k:=0 to length(mainform.Befehlssystem[j].Steuerung)-1 do
-                  begin
-                    if IsEqualGUID(Befehlssystem[j].Steuerung[k].GUID, pDimmerKernelChannel.BefehlTyp) then
-                    begin
-                      pDimmerKernelChannel.channel_steps:=Abs(mainform.Befehlssystem[j].Steuerung[k].CurrentValue - pDimmerKernelChannel.channel_endvalue);
-                      pDimmerKernelChannel.channel_startvalue:=mainform.Befehlssystem[j].Steuerung[k].CurrentValue;
-                      pDimmerKernelChannel.CurrentValue:=mainform.Befehlssystem[j].Steuerung[k].CurrentValue;
-                      mainform.StartBefehl(pDimmerKernelChannel.IndexGUID, pDimmerKernelChannel.CurrentValue);
-                      break;
-                    end;
-                  end;
-                end;
-
-                if pDimmerKernelChannel.IsDelayedChan then
-                begin
-                  StartDeviceSceneBefehl(pDimmerKernelChannel.IndexGUID, pDimmerKernelChannel.BefehlTyp, pDimmerKernelChannel.channel_endvalue, pDimmerKernelChannel.channel_fadetime, 0);
-
-                  // da in der oberen Zeile ein neues Dimmerkernelobjekt erstellt wird, kann dieses hier gelöscht werden
-                  pDimmerKernelChannel.DeleteChannel:=true;
-                end;
-              end;
-
-              if not pDimmerKernelChannel.DeleteChannel then
-              if (pDimmerKernelChannel.channel_fadetime=0) then
-              begin
-                // Fadetime=0
-{
-                for j:=0 to length(mainform.Befehlssystem)-1 do
-                begin
-                  for k:=0 to length(mainform.Befehlssystem[j].Steuerung)-1 do
-                  begin
-                    if IsEqualGUID(mainform.Befehlssystem[j].Steuerung[k].GUID, pDimmerKernelChannel.BefehlTyp) then
-                    begin
-}
-                      pDimmerKernelChannel.CurrentValue:=pDimmerKernelChannel.channel_endvalue;
-                      mainform.StartBefehl(pDimmerKernelChannel.IndexGUID, pDimmerKernelChannel.CurrentValue);
-{
-                      break;
-                    end;
-                  end;
-                end;
-}
-
-                pDimmerKernelChannel.DeleteChannel:=true;
-              end else if (pDimmerKernelChannel.channel_fadetime>0) then
-              begin
-                // Fadetime>0
-                pDimmerKernelChannel.channel_increase:=pDimmerKernelChannel.channel_increase+1;
-                if pDimmerKernelChannel.channel_steps>0 then
-                begin
-                  if pDimmerKernelChannel.channel_increase >= Round((pDimmerKernelChannel.channel_fadetime div DimmerKernelResolution) / pDimmerKernelChannel.channel_steps) then
-                  begin
-                    pDimmerKernelChannel.channel_increase:=0;
-
-                    if (pDimmerKernelChannel.CurrentValue<pDimmerKernelChannel.channel_endvalue) and ((pDimmerKernelChannel.FadeDirection=255) or (pDimmerKernelChannel.FadeDirection=0)) then
-                    begin
-                      // Nach oben Dimmen
-                      pDimmerKernelChannel.FadeDirection:=255;
-                      if (pDimmerKernelChannel.channel_fadetime<10000) then
-                      begin
-                        inkrement:=Round(pDimmerKernelChannel.channel_steps / (pDimmerKernelChannel.channel_fadetime div DimmerKernelResolution));
-                        if inkrement<1 then
-                          inkrement:=1;
-
-                        if pDimmerKernelChannel.CurrentValue+inkrement<255 then
-                          pDimmerKernelChannel.CurrentValue:=pDimmerKernelChannel.CurrentValue+inkrement//1 // TODO: da 255 Schritte durchfahren werden, werden hier mindestens 255*20ms=5100ms=5.1s benötigt. Kleinere Fadezeiten sind derzeit nicht möglich!!!
-                        else
-                          pDimmerKernelChannel.CurrentValue:=255;
-                      end else
-                      begin
-                        if pDimmerKernelChannel.CurrentValue+1<255 then
-                          pDimmerKernelChannel.CurrentValue:=pDimmerKernelChannel.CurrentValue+1//1 // TODO: da 255 Schritte durchfahren werden, werden hier mindestens 255*20ms=5100ms=5.1s benötigt. Kleinere Fadezeiten sind derzeit nicht möglich!!!
-                        else
-                          pDimmerKernelChannel.CurrentValue:=255;
-                      end;
-                    end else if (pDimmerKernelChannel.CurrentValue>pDimmerKernelChannel.channel_endvalue) and ((pDimmerKernelChannel.FadeDirection=128) or (pDimmerKernelChannel.FadeDirection=0)) then
-                    begin
-                      // Nach unten Dimmen
-                      pDimmerKernelChannel.FadeDirection:=128;
-                      if (pDimmerKernelChannel.channel_fadetime<10000) then
-                      begin
-                        inkrement:=Round(pDimmerKernelChannel.channel_steps / (pDimmerKernelChannel.channel_fadetime div DimmerKernelResolution));
-                        if inkrement<1 then
-                          inkrement:=1;
-
-                        if pDimmerKernelChannel.CurrentValue-inkrement>0 then
-                          pDimmerKernelChannel.CurrentValue:=pDimmerKernelChannel.CurrentValue-inkrement//1 // TODO: da 255 Schritte durchfahren werden, werden hier mindestens 255*20ms=5100ms=5.1s benötigt. Kleinere Fadezeiten sind derzeit nicht möglich!!!
-                        else
-                          pDimmerKernelChannel.CurrentValue:=0;
-                      end else
-                      begin
-                        if pDimmerKernelChannel.CurrentValue-1>0 then
-                          pDimmerKernelChannel.CurrentValue:=pDimmerKernelChannel.CurrentValue-1//1 // TODO: da 255 Schritte durchfahren werden, werden hier mindestens 255*20ms=5100ms=5.1s benötigt. Kleinere Fadezeiten sind derzeit nicht möglich!!!
-                        else
-                          pDimmerKernelChannel.CurrentValue:=0;
-                      end;
-                    end else
-                    begin
-                      pDimmerKernelChannel.DeleteChannel:=true;
-                    end;
-
-                    StartBefehl(pDimmerKernelChannel.IndexGUID, pDimmerKernelChannel.CurrentValue);
-                  end;
-                end else
-                begin
-                  // nichts zu tun, da Schritte zwischen Ist- und Sollwert bereits =0
-                  pDimmerKernelChannel.DeleteChannel:=true;
-                end;
-              end;
-
-              if not pDimmerKernelChannel.DeleteChannel then
-              if pDimmerKernelChannel.CurrentValue=pDimmerKernelChannel.channel_endvalue Then
-              begin
-                // Kanal löschen, da fertig gedimmt
-                pDimmerKernelChannel.DeleteChannel:=true;
-              end;
-            end; // Ende von Befehl faden
-          end; // Ende von Case DimmerChannelTyp
-        end;
-      end else // Ende von "if not Delete then"
-      begin
-      end; // Ende von "if not Delete then else"
-    end; // Ende von DimmerkernelChannel ForToDo
-
-    // Garbage-Collector: Alle zum Löschen freigegebenen Kanäle löschen
-    for j:=length(DimmerKernelChannelArray)-1 downto 0 do
+  EngineChangesActive:=true;
+  try
+    Count:=Engine.FetchChanges(EngineChanges);
+    for i:=0 to Count-1 do
     begin
-      pDimmerKernelChannel2:=DimmerKernelChannelArray[j];
-      if pDimmerKernelChannel2<>nil then
+      ch:=EngineChanges[i].Channel;
+      if ch>lastchan then continue;
+
+      if (EngineChanges[i].Flags and cfStarted)<>0 then
       begin
-        if (pDimmerKernelChannel2.DeleteChannel) then
-        begin
-          dispose(pDimmerKernelChannel2);
-          DimmerKernelChannelArray[j]:=DimmerKernelChannelArray[length(DimmerKernelChannelArray)-1];
-          setlength(DimmerKernelChannelArray,length(DimmerKernelChannelArray)-1);
-        end else if (pDimmerKernelChannel2.channel_endvalue=channel_value[pDimmerKernelChannel2.channel]) and (not pDimmerKernelChannel2.IsDelayedChan) then
-        begin
-          // Endwert des Kanals ist erreicht -> Löschen
-{
-          // ist glaube ich nicht notwendig
-          dispose(pDimmerKernelChannel2);
-          DimmerKernelChannelArray[j]:=DimmerKernelChannelArray[length(DimmerKernelChannelArray)-1];
-          setlength(DimmerKernelChannelArray,length(DimmerKernelChannelArray)-1);
-}
-        end;
+        // Die Verzögerung dieses Kanals ist abgelaufen
+        IsBlackoutMode:=false;
+        AnnounceFade(ch, EngineChanges[i].StartValue, EngineChanges[i].EndValue, EngineChanges[i].Fadetime);
+      end;
+      if (EngineChanges[i].Flags and cfValue)<>0 then
+        SendMSG(MSG_ACTUALCHANNELVALUE, ch, maxres-data.ch[ch]); // channel_value kann bereits den Startwert eines neuen Jobs enthalten
+      if (EngineChanges[i].Flags and cfFinished)<>0 then
+        EngineFadeFinished(ch);
+    end;
+  finally
+    EngineChangesActive:=false;
+  end;
+end;
+
+function TMainform.DimmerkernelJobCount:integer;
+begin
+  Result:=Engine.JobCount+UIEngine.JobCount;
+end;
+
+procedure TMainform.EngineFadeFinished(Channel:integer);
+var
+  j:integer;
+begin
+  // DDF-Fenster aktualisieren
+  for j:=0 to length(DDFWindows)-1 do
+    DDFWindows[j].refreshchannel[Channel]:=true;
+  // DeviceScene-Fenster aktualisieren
+  if DDFWindowDeviceScene.Showing then
+    DDFWindowDeviceScene.refreshchannel[Channel]:=true;
+  // Gerätesteuerungsfenster aktualisieren
+  if geraetesteuerung.Showing then
+    geraetesteuerung.refreshchannel[Channel]:=true;
+end;
+
+// Audiodatei faden
+procedure TMainform.EngineAudioJob(Job:PDimmerKernelChannel);
+var
+  j:integer;
+  volume:single;
+  Job2:PDimmerKernelChannel;
+begin
+  // Die Audioszene kann während des Überblendens gelöscht worden sein
+  if (Job.Index<0) or (Job.Index>=length(AudioszenenCHAN)) then
+  begin
+    Job.DeleteChannel:=true;
+    exit;
+  end;
+
+  if not Job.DontSetValues then
+  begin
+    // Kanal ist das erste Mal an der Reihe
+    Job.DontSetValues:=true;
+
+    // Zunächst alle anderen Dimmerkanäle mit gleicher Adresse zum Löschen freigeben, sofern sie bereits dimmen
+    for j:=UIEngine.JobCount-1 downto 0 do
+    begin
+      Job2:=UIEngine.Jobs[j];
+      if (Job2.ChannelType=jtAudio) and (Job2.Index=Job.Index) and not (Job2=Job) and not (Job2.channel_delay>0) then
+      begin
+        // Delay ist vorbei, Kanal hat gleiche Adresse und ist nicht identisch mit gleich auszuführendem. Also kann gelöscht werden.
+        Job2.DeleteChannel:=true;
+      end;
+    end;
+  end else
+  begin
+    BASS_ChannelGetAttribute(AudioszenenCHAN[Job.Index].MixerHandle, BASS_ATTRIB_VOL, volume);
+
+    if Job.Start then
+    begin
+      // Audiodatei soll gestartet werden
+      if not (BASS_ChannelIsActive(AudioszenenCHAN[Job.Index].MixerHandle)=BASS_ACTIVE_PLAYING) then
+      begin
+        BASS_ChannelPlay(AudioszenenCHAN[Job.Index].MixerHandle, False);
+        volume:=0;
+        BASS_ChannelSetAttribute(AudioszenenCHAN[Job.Index].MixerHandle, BASS_ATTRIB_VOL, volume);
+      end;
+
+      if (Job.channel_steps>0) then
+      begin
+        // Einblenden
+        if volume+(Job.channel_steps/(65535/DimmerKernelResolution))<=1 then
+          volume:=volume+(Job.channel_steps/(65535/DimmerKernelResolution))
+        else
+          volume:=Job.channel_endvalue/65535;
       end else
       begin
-        // Letztes Element auf freiwerdenden Platz und letztes Element löschen
-        DimmerKernelChannelArray[j]:=DimmerKernelChannelArray[length(DimmerKernelChannelArray)-1];
-        setlength(DimmerKernelChannelArray,length(DimmerKernelChannelArray)-1);
+        volume:=Job.channel_endvalue/65535;
+      end;
+      Job.channel_increase:=round(volume*65535);
+      BASS_ChannelSetAttribute(AudioszenenCHAN[Job.Index].MixerHandle, BASS_ATTRIB_VOL, volume);
+
+      // Wenn Endwert erreicht oder überschritten, dann DimmerKanal löschen
+      if (volume>=(Job.channel_endvalue/65535)) or (volume>=1) then
+      begin
+        Job.DeleteChannel:=true;
+      end;
+    end else
+    begin
+      // Audiodatei soll beendet werden
+      if (Job.channel_steps>0) then
+      begin
+        // Ausblenden
+        if volume-(Job.channel_steps/(65535/DimmerKernelResolution))>=0 then
+          volume:=volume-(Job.channel_steps/(65535/DimmerKernelResolution))
+        else
+          volume:=0;
+      end else
+      begin
+        volume:=0;
+      end;
+      Job.channel_increase:=round(volume*65535);
+      BASS_ChannelSetAttribute(AudioszenenCHAN[Job.Index].MixerHandle, BASS_ATTRIB_VOL, volume);
+
+      // Wenn Endwert erreicht oder unterschritten, dann Datei beenden und DimmerKanal löschen
+      if (volume<=(Job.channel_endvalue/65535)) or (volume<=0) then
+      begin
+        BASS_ChannelStop(AudioszenenCHAN[Job.Index].MixerHandle);
+        BASS_Mixer_ChannelRemove(AudioszenenCHAN[Job.Index].StandardHandle);
+        BASS_StreamFree(AudioszenenCHAN[Job.Index].StandardHandle);
+        BASS_StreamFree(AudioszenenCHAN[Job.Index].MixerHandle);
+        AudioszenenCHAN[Job.Index].StandardHandle:=0;
+        AudioszenenCHAN[Job.Index].MixerHandle:=0;
+        Job.DeleteChannel:=true;
+      end;
+    end;
+  end; // Ende von DontSetValues
+end;
+
+// Szenenbefehl faden
+procedure TMainform.EngineCommandJob(Job:PDimmerKernelChannel);
+var
+  j,k,inkrement:integer;
+begin
+  if not Job.DontSetValues then
+  begin
+    // Kanal ist das erste Mal an der Reihe (nach Ablauf des Delay oder bei Delay=0)
+    Job.DontSetValues:=true;
+
+{
+    // Zunächst alle anderen Dimmerkanäle mit gleicher Adresse zum Löschen freigeben, sofern sie bereits dimmen
+    for j:=UIEngine.JobCount-1 downto 0 do
+    begin
+      Job2:=UIEngine.Jobs[j];
+      if IsEqualGUID(Job2.BefehlTyp, Job.BefehlTyp) and not (Job2=Job) and not (Job2.channel_delay>0) then
+      begin
+        // Delay ist vorbei, Kanal hat gleiche Adresse und ist nicht identisch mit gleich auszuführendem. Also kann gelöscht werden.
+        Job2.DeleteChannel:=true;
+      end;
+    end;
+}
+    // Nun die neuen Dimmerwerte setzen
+    for j:=0 to length(Befehlssystem)-1 do
+    begin
+      for k:=0 to length(Befehlssystem[j].Steuerung)-1 do
+      begin
+        if IsEqualGUID(Befehlssystem[j].Steuerung[k].GUID, Job.BefehlTyp) then
+        begin
+          Job.channel_steps:=Abs(Befehlssystem[j].Steuerung[k].CurrentValue - Job.channel_endvalue);
+          Job.channel_startvalue:=Befehlssystem[j].Steuerung[k].CurrentValue;
+          Job.CurrentValue:=Befehlssystem[j].Steuerung[k].CurrentValue;
+          StartBefehl(Job.IndexGUID, Job.CurrentValue);
+          break;
+        end;
       end;
     end;
 
-//    if MeasureKernelLaufzeit then
+    if Job.IsDelayedChan then
     begin
-      dTime2 := GetTime();
-      KernelLaufzeit:=dTime2-dTime1;
+      StartDeviceSceneBefehl(Job.IndexGUID, Job.BefehlTyp, Job.channel_endvalue, Job.channel_fadetime, 0);
+
+      // da in der oberen Zeile ein neues Dimmerkernelobjekt erstellt wird, kann dieses hier gelöscht werden
+      Job.DeleteChannel:=true;
     end;
-  end; // end von with mainform
+  end;
+
+  if not Job.DeleteChannel then
+  if (Job.channel_fadetime=0) then
+  begin
+    // Fadetime=0
+{
+    for j:=0 to length(Befehlssystem)-1 do
+    begin
+      for k:=0 to length(Befehlssystem[j].Steuerung)-1 do
+      begin
+        if IsEqualGUID(Befehlssystem[j].Steuerung[k].GUID, Job.BefehlTyp) then
+        begin
+}
+          Job.CurrentValue:=Job.channel_endvalue;
+          StartBefehl(Job.IndexGUID, Job.CurrentValue);
+{
+          break;
+        end;
+      end;
+    end;
+}
+
+    Job.DeleteChannel:=true;
+  end else if (Job.channel_fadetime>0) then
+  begin
+    // Fadetime>0
+    Job.channel_increase:=Job.channel_increase+1;
+    if Job.channel_steps>0 then
+    begin
+      if Job.channel_increase >= Round(UIEngine.StepCount(Job) / Job.channel_steps) then
+      begin
+        Job.channel_increase:=0;
+
+        if (Job.CurrentValue<Job.channel_endvalue) and ((Job.FadeDirection=255) or (Job.FadeDirection=0)) then
+        begin
+          // Nach oben Dimmen
+          Job.FadeDirection:=255;
+          if (Job.channel_fadetime<10000) then
+          begin
+            inkrement:=Round(Job.channel_steps / UIEngine.StepCount(Job));
+            if inkrement<1 then
+              inkrement:=1;
+
+            if Job.CurrentValue+inkrement<255 then
+              Job.CurrentValue:=Job.CurrentValue+inkrement//1 // TODO: da 255 Schritte durchfahren werden, werden hier mindestens 255*20ms=5100ms=5.1s benötigt. Kleinere Fadezeiten sind derzeit nicht möglich!!!
+            else
+              Job.CurrentValue:=255;
+          end else
+          begin
+            if Job.CurrentValue+1<255 then
+              Job.CurrentValue:=Job.CurrentValue+1//1 // TODO: da 255 Schritte durchfahren werden, werden hier mindestens 255*20ms=5100ms=5.1s benötigt. Kleinere Fadezeiten sind derzeit nicht möglich!!!
+            else
+              Job.CurrentValue:=255;
+          end;
+        end else if (Job.CurrentValue>Job.channel_endvalue) and ((Job.FadeDirection=128) or (Job.FadeDirection=0)) then
+        begin
+          // Nach unten Dimmen
+          Job.FadeDirection:=128;
+          if (Job.channel_fadetime<10000) then
+          begin
+            inkrement:=Round(Job.channel_steps / UIEngine.StepCount(Job));
+            if inkrement<1 then
+              inkrement:=1;
+
+            if Job.CurrentValue-inkrement>0 then
+              Job.CurrentValue:=Job.CurrentValue-inkrement//1 // TODO: da 255 Schritte durchfahren werden, werden hier mindestens 255*20ms=5100ms=5.1s benötigt. Kleinere Fadezeiten sind derzeit nicht möglich!!!
+            else
+              Job.CurrentValue:=0;
+          end else
+          begin
+            if Job.CurrentValue-1>0 then
+              Job.CurrentValue:=Job.CurrentValue-1//1 // TODO: da 255 Schritte durchfahren werden, werden hier mindestens 255*20ms=5100ms=5.1s benötigt. Kleinere Fadezeiten sind derzeit nicht möglich!!!
+            else
+              Job.CurrentValue:=0;
+          end;
+        end else
+        begin
+          Job.DeleteChannel:=true;
+        end;
+
+        StartBefehl(Job.IndexGUID, Job.CurrentValue);
+      end;
+    end else
+    begin
+      // nichts zu tun, da Schritte zwischen Ist- und Sollwert bereits =0
+      Job.DeleteChannel:=true;
+    end;
+  end;
+
+  if not Job.DeleteChannel then
+  if Job.CurrentValue=Job.channel_endvalue Then
+  begin
+    // Kanal löschen, da fertig gedimmt
+    Job.DeleteChannel:=true;
+  end;
 end;
 
 procedure ExecuteBewegungsszenenEvent;
@@ -11716,6 +11583,10 @@ begin
           //AktuellerEffekt[i].Aktiv:=false;
         end else
         begin
+          // Effektschritte können zwischenzeitlich gelöscht worden sein
+          if (AktuellerEffekt[i].AktuellerSchritt<0) or (AktuellerEffekt[i].AktuellerSchritt>=length(effektsequenzereffekte[i].Effektschritte)) then
+            AktuellerEffekt[i].AktuellerSchritt:=0;
+
   //        timevalue:=round((effektsequenzereffekte[i].Effektschritte[AktuellerEffekt[i].AktuellerSchritt].wartezeit)*(256-effektsequenzereffekte[i].speed)/128);
 
           effektspeedvalue:=effektsequenzereffekte[i].speed+(256-masterform.speedmaster.position);
@@ -12621,7 +12492,7 @@ begin
         begin
           if szenenverwaltung_formarray[length(szenenverwaltung_formarray)-1].VST.SelectedCount>0 then
 		  begin
-			SzenenData:=szenenverwaltung_formarray[length(szenenverwaltung_formarray)-1].VST.GetNodeData(szenenverwaltung_formarray[length(szenenverwaltung_formarray)-1].VST.FocusedNode);
+			SzenenData:=szenenverwaltung_formarray[length(szenenverwaltung_formarray)-1].VST.GetNodeData(szenenverwaltung_formarray[length(szenenverwaltung_formarray)-1].VST.GetFirstSelected(false));
 
 			SendMSG(MSG_LIBRARYVALUE, mainform.GetSceneInfo2(SzenenData^.ID,'name'), GUIDToString(SzenenData^.ID));
 		  end;
@@ -13929,6 +13800,8 @@ begin
   AutoFader.Enabled:=false;
   AutoFader.Interval:=DimmerkernelResolution;
   AutoFader.Enabled:=true;
+  Engine.Resolution:=DimmerkernelResolution;
+  Engine.StartThread;
   BewegungsszenenTimer.Enabled:=true;
   DebugAddToLine(' - OK');
 
@@ -14964,6 +14837,7 @@ end;
 
 procedure Tmainform.StartAudioSzene(ID: TGUID);
 var
+  Job:PDimmerKernelChannel;
   i,j,k:integer;
   chaninfo:BASS_ChannelInfo;
 begin
@@ -15002,24 +14876,22 @@ begin
           end;
 
           // Einblenden eintragen
-          new(pDimmerChannel);
-          pDimmerChannel.Start:=true;
-          pDimmerChannel.ChannelType:=1;
-          pDimmerChannel.Index:=i;
+          Job:=UIEngine.NewJob(jtAudio);
+          Job.Start:=true;
+          Job.Index:=i;
           if Audioszenen[i].FadeinTime>0 then
-            pDimmerChannel.channel_steps:=round((Audioszenen[i].Volume*65535)/Audioszenen[i].FadeinTime)
+            Job.channel_steps:=round((Audioszenen[i].Volume*65535)/Audioszenen[i].FadeinTime)
           else
-            pDimmerChannel.channel_steps:=0;
-          pDimmerChannel.channel_delay:=0;
-          pDimmerChannel.channel_endvalue := round(Audioszenen[i].Volume*65535);
-          pDimmerChannel.channel_fadetime := (Audioszenen[i].FadeinTime);
-          pDimmerChannel.DeleteChannel:=false;
-          pDimmerChannel.DontSetValues:=false;
-          pDimmerChannel.IsDelayedChan:=false;
-          pDimmerChannel.FadeDirection:=0;
+            Job.channel_steps:=0;
+          Job.channel_delay:=0;
+          Job.channel_endvalue := round(Audioszenen[i].Volume*65535);
+          Job.channel_fadetime := (Audioszenen[i].FadeinTime);
+          Job.DeleteChannel:=false;
+          Job.DontSetValues:=false;
+          Job.IsDelayedChan:=false;
+          Job.FadeDirection:=0;
 
-          setlength(DimmerKernelChannelArray,length(DimmerKernelChannelArray)+1);
-          DimmerKernelChannelArray[length(DimmerKernelChannelArray)-1]:=pDimmerChannel;
+          UIEngine.AddJob(Job);
         end;
       end;
       break;
@@ -15033,30 +14905,29 @@ end;
 
 procedure Tmainform.StopAudioSzene(ID: TGUID);
 var
+  Job:PDimmerKernelChannel;
   i:integer;
 begin
   for i:=0 to length(AudioSzenen)-1 do
   begin
     if IsEqualGUID(ID,AudioSzenen[i].ID) then
     begin
-      new(pDimmerChannel);
-      pDimmerChannel.Start:=false;
-      pDimmerChannel.ChannelType:=1;
-      pDimmerChannel.Index:=i;
+      Job:=UIEngine.NewJob(jtAudio);
+      Job.Start:=false;
+      Job.Index:=i;
       if Audioszenen[i].FadeoutTime>0 then
-        pDimmerChannel.channel_steps:=round((Audioszenen[i].Volume*65535)/Audioszenen[i].FadeoutTime)
+        Job.channel_steps:=round((Audioszenen[i].Volume*65535)/Audioszenen[i].FadeoutTime)
       else
-        pDimmerChannel.channel_steps:=0;
-      pDimmerChannel.channel_delay:=0;
-      pDimmerChannel.channel_endvalue := 0;
-      pDimmerChannel.channel_fadetime := (Audioszenen[i].FadeoutTime);
-      pDimmerChannel.DeleteChannel:=false;
-      pDimmerChannel.DontSetValues:=false;
-      pDimmerChannel.IsDelayedChan:=false;
-      pDimmerChannel.FadeDirection:=0;
+        Job.channel_steps:=0;
+      Job.channel_delay:=0;
+      Job.channel_endvalue := 0;
+      Job.channel_fadetime := (Audioszenen[i].FadeoutTime);
+      Job.DeleteChannel:=false;
+      Job.DontSetValues:=false;
+      Job.IsDelayedChan:=false;
+      Job.FadeDirection:=0;
 
-      setlength(DimmerKernelChannelArray,length(DimmerKernelChannelArray)+1);
-      DimmerKernelChannelArray[length(DimmerKernelChannelArray)-1]:=pDimmerChannel;
+      UIEngine.AddJob(Job);
       break;
     end;
   end;
@@ -18427,30 +18298,30 @@ begin
 end;
 
 procedure Tmainform.StartDeviceSceneBefehl(ID, Typ: TGUID; Value, Fadetime, Delay:Integer);
+var
+  Job:PDimmerKernelChannel;
 begin
   if Fadetime<0 then
     Fadetime:=Random(abs(Fadetime));
 
   if (Fadetime>0) or (Delay>0) then
   begin
-    new(pDimmerChannel);
-    pDimmerChannel.Start:=false;
-    pDimmerChannel.ChannelType:=2;
-    pDimmerChannel.Index:=0;
-    pDimmerChannel.IndexGUID:=ID;
-    pDimmerChannel.BefehlTyp:=Typ;
-    pDimmerChannel.channel_delay:=Delay;
-    pDimmerChannel.channel_increase:=0;
-    pDimmerChannel.channel_startvalue:=0;
-    pDimmerChannel.channel_endvalue:=Value;
-    pDimmerChannel.channel_fadetime:=Fadetime;
-    pDimmerChannel.DeleteChannel:=false;
-    pDimmerChannel.DontSetValues:=false;
-    pDimmerChannel.IsDelayedChan:=(Delay>0);
-    pDimmerChannel.FadeDirection:=0;
+    Job:=UIEngine.NewJob(jtCommand);
+    Job.Start:=false;
+    Job.Index:=0;
+    Job.IndexGUID:=ID;
+    Job.BefehlTyp:=Typ;
+    Job.channel_delay:=Delay;
+    Job.channel_increase:=0;
+    Job.channel_startvalue:=0;
+    Job.channel_endvalue:=Value;
+    Job.channel_fadetime:=Fadetime;
+    Job.DeleteChannel:=false;
+    Job.DontSetValues:=false;
+    Job.IsDelayedChan:=(Delay>0);
+    Job.FadeDirection:=0;
 
-    setlength(DimmerKernelChannelArray,length(DimmerKernelChannelArray)+1);
-    DimmerKernelChannelArray[length(DimmerKernelChannelArray)-1]:=pDimmerChannel;
+    UIEngine.AddJob(Job);
   end else
   begin
     StartBefehl(ID, Value);
@@ -18577,10 +18448,22 @@ begin
   end;
 end;
 
+var
+  // Derzeit in Bearbeitung befindliche Effekte. Verhindert einen Stapelüberlauf, wenn sich Effekte über
+  // Effektschritte (direkt oder im Kreis) gegenseitig starten bzw. stoppen.
+  StartEffektStack: array of TGUID;
+  StopEffektStack: array of TGUID;
+
 procedure TMainform.StartEffekt(ID: TGUID);
 var
   i:integer;
 begin
+  for i:=0 to length(StartEffektStack)-1 do
+    if IsEqualGUID(StartEffektStack[i], ID) then exit;
+  setlength(StartEffektStack, length(StartEffektStack)+1);
+  StartEffektStack[length(StartEffektStack)-1]:=ID;
+  try
+
   SendMSG(MSG_STARTEFFECT, GUIDtoString(ID), 0);
 
   // Effektschritt ausführen
@@ -18610,6 +18493,10 @@ begin
     end;
   end;
   effektsequenzer.RefreshGUI:=true;
+
+  finally
+    setlength(StartEffektStack, length(StartEffektStack)-1);
+  end;
 end;
 
 procedure TMainform.StopEffekt(ID: TGUID);
@@ -18617,6 +18504,12 @@ var
   i,j,k,l,deviceposition,groupposition:integer;
   channeltype:string;
 begin
+  for i:=0 to length(StopEffektStack)-1 do
+    if IsEqualGUID(StopEffektStack[i], ID) then exit;
+  setlength(StopEffektStack, length(StopEffektStack)+1);
+  StopEffektStack[length(StopEffektStack)-1]:=ID;
+  try
+
   SendMSG(MSG_STOPEFFECT, GUIDtoString(ID), 0);
 
   // Effektschritt ausführen
@@ -18709,6 +18602,10 @@ begin
     end;
   end;
   effektsequenzer.RefreshGUI:=true;
+
+  finally
+    setlength(StopEffektStack, length(StopEffektStack)-1);
+  end;
 end;
 
 procedure TMainform.StartEffektstep(ID: TGUID; Schrittnummer:Word);
@@ -18723,7 +18620,7 @@ begin
   begin
     if IsEqualGUID(ID,effektsequenzereffekte[i].ID) then
     begin
-      if length(effektsequenzereffekte[i].Effektschritte)>0 then
+      if Schrittnummer<length(effektsequenzereffekte[i].Effektschritte) then
       begin
         if (effektsequenzereffekte[i].Effektschritte[Schrittnummer].DeactivateLastScene) then
         begin
@@ -20111,6 +20008,8 @@ function Tmainform.ChangeSceneWithLibrary(ID:TGUID):TGUID;
 var
   SzenenData:PTreeData;
 begin
+  result:=ID; // Standard, falls nichts ausgewählt wurde
+
   setlength(szenenverwaltung_formarray,length(szenenverwaltung_formarray)+1);
   szenenverwaltung_formarray[length(szenenverwaltung_formarray)-1]:=Tszenenverwaltungform.Create(self);
 
@@ -20802,31 +20701,9 @@ begin
 
   Audioeffektplayerform.StopEffektaudioClick(nil);
 
-  for j:=length(DimmerKernelChannelArray)-1 downto 0 do
-  begin
-    pDimmerKernelChannel2:=DimmerKernelChannelArray[j];
-    channel_endvalue[pDimmerKernelChannel2.channel]:=channel_value[pDimmerKernelChannel2.channel];
-    pDimmerKernelChannel2.DeleteChannel:=true;
-  end;
-
-  // Garbage-Collector: Alle zum Löschen freigegebenen Kanäle löschen
-  for j:=length(DimmerKernelChannelArray)-1 downto 0 do
-  begin
-    pDimmerKernelChannel2:=DimmerKernelChannelArray[j];
-    if pDimmerKernelChannel2<>nil then
-    begin
-      if (pDimmerKernelChannel2.DeleteChannel) then
-      begin
-        dispose(pDimmerKernelChannel2);
-        DimmerKernelChannelArray[j]:=DimmerKernelChannelArray[length(DimmerKernelChannelArray)-1];
-        setlength(DimmerKernelChannelArray,length(DimmerKernelChannelArray)-1);
-      end;
-    end else
-    begin
-      DimmerKernelChannelArray[j]:=DimmerKernelChannelArray[length(DimmerKernelChannelArray)-1];
-      setlength(DimmerKernelChannelArray,length(DimmerKernelChannelArray)-1);
-    end;
-  end;
+  // Alle laufenden Dimmvorgänge beenden
+  Engine.CancelAll;
+  UIEngine.CancelAll;
 end;
 
 procedure Tmainform.SetSceneTime(ID:TGUID; Zeit:integer);
@@ -21036,9 +20913,15 @@ var
 begin
   i:=WelcherEffekt;
 
+  if (i<0) or (i>=length(effektsequenzereffekte)) or (i>=length(AktuellerEffekt)) then exit;
+
   if AktuellerEffekt[i].PleaseStopOnNextStep then
   begin
     StopEffekt(effektsequenzereffekte[i].ID);
+  end else if length(effektsequenzereffekte[i].Effektschritte)=0 then
+  begin
+    // Effekt ohne Schritte -> nichts auszuführen
+    AktuellerEffekt[i].AktuellerSchritt:=0;
   end else
   begin
     if ((not (Sender=Optotimer))) or ((AktuellerEffekt[i].Aktiv) and (AktuellerEffekt[i].beatgesteuert) and (Sender=Optotimer)) then
@@ -21113,6 +20996,12 @@ begin
             end;
           end;
 
+          // Bei nur einem Effektschritt (oder zwischenzeitlich gelöschten Schritten) im gültigen Bereich bleiben
+          if AktuellerEffekt[i].AktuellerSchritt>=length(effektsequenzereffekte[i].Effektschritte) then
+            AktuellerEffekt[i].AktuellerSchritt:=length(effektsequenzereffekte[i].Effektschritte)-1;
+          if AktuellerEffekt[i].AktuellerSchritt<0 then
+            AktuellerEffekt[i].AktuellerSchritt:=0;
+
           StartEffektstep(effektsequenzereffekte[i].ID, AktuellerEffekt[i].AktuellerSchritt);
         end;
         3:
@@ -21120,7 +21009,7 @@ begin
           oldposition:=AktuellerEffekt[i].AktuellerSchritt;
           Randomize;
           AktuellerEffekt[i].AktuellerSchritt:=Random(length(effektsequenzereffekte[i].Effektschritte));
-          if AktuellerEffekt[i].AktuellerSchritt=oldposition then
+          if (AktuellerEffekt[i].AktuellerSchritt=oldposition) and (length(effektsequenzereffekte[i].Effektschritte)>1) then // bei nur einem Schritt sonst Endlosschleife
           repeat
             AktuellerEffekt[i].AktuellerSchritt:=Random(length(effektsequenzereffekte[i].Effektschritte));
           until AktuellerEffekt[i].AktuellerSchritt<>oldposition;
@@ -25157,6 +25046,7 @@ begin
       begin
         if (strtoint(value[1])>=1) and (strtoint(value[1])<=8192) then
           devices[i].Startaddress:=strtoint(value[1]);
+        mainform.InvalidateDeviceMap;
         break;
       end;
     end;
@@ -27089,10 +26979,10 @@ begin
       ShowText:=_('Erstellte Szenen:')+' '+inttostr(i);
       _MainformPreBuffer.Canvas.TextOut(_MainformPreBuffer.Width-_MainformPreBuffer.Canvas.TextWidth(ShowText)-16, 25, ShowText);
       // Dimmerkernelzeit
-      if length(mainform.DimmerkernelChannelArray)=1 then
-        ShowText:=_('Dimmerkernel:')+' '+inttostr(length(mainform.DimmerkernelChannelArray))+' '+_('Job')
+      if DimmerkernelJobCount=1 then
+        ShowText:=_('Dimmerkernel:')+' '+inttostr(DimmerkernelJobCount)+' '+_('Job')
       else
-        ShowText:=_('Dimmerkernel:')+' '+inttostr(length(mainform.DimmerkernelChannelArray))+' '+_('Jobs');
+        ShowText:=_('Dimmerkernel:')+' '+inttostr(DimmerkernelJobCount)+' '+_('Jobs');
 
       if trunc(mainform.KernelLaufzeit*1000000)>1000 then
         ShowText:=ShowText+' ['+FloatToStrF(mainform.KernelLaufzeit*1000, ffFixed, 4, 2)+'ms/'
@@ -27565,6 +27455,8 @@ var
   i: integer;
 begin
   // Bestehende Bilder löschen
+  if Assigned(grafischebuehnenansicht) then
+    grafischebuehnenansicht.ClearIconCache;
   for i:=devicepictures32.Items.Count-1 downto 0 do
     devicepictures32.Items.Delete(i);
   for i:=devicepictures64.Items.Count-1 downto 0 do
@@ -27687,7 +27579,7 @@ begin
     begin
       AktuellerEffekt[i].AnzahlBeats:=AktuellerEffekt[i].AnzahlBeats+1;
 
-      if AktuellerEffekt[i].AktuellerSchritt<length(effektsequenzereffekte[i].Effektschritte) then
+      if (AktuellerEffekt[i].AktuellerSchritt>=0) and (AktuellerEffekt[i].AktuellerSchritt<length(effektsequenzereffekte[i].Effektschritte)) then
       begin
         if AktuellerEffekt[i].AnzahlBeats>=effektsequenzereffekte[i].Effektschritte[AktuellerEffekt[i].AktuellerSchritt].AnzahlBeats then
         begin

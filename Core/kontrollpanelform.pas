@@ -226,6 +226,7 @@ type
     //f_ptFirst:TPoint;
     //f_dwArguments:Int64;     //saved T/G dw arguments
     LastTouchEvent:integer;
+    TouchLeftDownSent:boolean; // true, solange ein per mouse_event() simulierter Linksklick noch nicht losgelassen wurde
     MyTouchPoint:TPoint;
     ssTouch:boolean;
 
@@ -915,8 +916,13 @@ begin
       szenenverwaltung_formarray[length(szenenverwaltung_formarray)-1].Positionselection:=mainform.kontrollpanelbuttons[SelectedBtn.Y][SelectedBtn.X].ID;
       if (szenenverwaltung_formarray[length(szenenverwaltung_formarray)-1].showmodal=mrOK) then
       begin
-        if szenenverwaltung_formarray[length(szenenverwaltung_formarray)-1].VST.SelectedCount=0 then exit;
-        SzenenData:=szenenverwaltung_formarray[length(szenenverwaltung_formarray)-1].VST.GetNodeData(szenenverwaltung_formarray[length(szenenverwaltung_formarray)-1].VST.FocusedNode);
+        if szenenverwaltung_formarray[length(szenenverwaltung_formarray)-1].VST.SelectedCount=0 then
+        begin
+          szenenverwaltung_formarray[length(szenenverwaltung_formarray)-1].Free;
+          setlength(szenenverwaltung_formarray,length(szenenverwaltung_formarray)-1);
+          exit;
+        end;
+        SzenenData:=szenenverwaltung_formarray[length(szenenverwaltung_formarray)-1].VST.GetNodeData(szenenverwaltung_formarray[length(szenenverwaltung_formarray)-1].VST.GetFirstSelected(false));
 
         mainform.kontrollpanelbuttons[SelectedBtn.Y][SelectedBtn.X].ID:=SzenenData^.ID;
         mainform.kontrollpanelbuttons[SelectedBtn.Y][SelectedBtn.X].Name:=mainform.GetSceneInfo2(SzenenData^.ID,'name');
@@ -938,8 +944,13 @@ begin
       szenenverwaltung_formarray[length(szenenverwaltung_formarray)-1].Positionen[0]:=mainform.kontrollpanelbuttons[SelectedBtn.Y][SelectedBtn.X].ID;
       if (szenenverwaltung_formarray[length(szenenverwaltung_formarray)-1].showmodal=mrOK) then
       begin
-        if szenenverwaltung_formarray[length(szenenverwaltung_formarray)-1].VST.SelectedCount=0 then exit;
-        SzenenData:=szenenverwaltung_formarray[length(szenenverwaltung_formarray)-1].VST.GetNodeData(szenenverwaltung_formarray[length(szenenverwaltung_formarray)-1].VST.FocusedNode);
+        if szenenverwaltung_formarray[length(szenenverwaltung_formarray)-1].VST.SelectedCount=0 then
+        begin
+          szenenverwaltung_formarray[length(szenenverwaltung_formarray)-1].Free;
+          setlength(szenenverwaltung_formarray,length(szenenverwaltung_formarray)-1);
+          exit;
+        end;
+        SzenenData:=szenenverwaltung_formarray[length(szenenverwaltung_formarray)-1].VST.GetNodeData(szenenverwaltung_formarray[length(szenenverwaltung_formarray)-1].VST.GetFirstSelected(false));
 
         mainform.kontrollpanelbuttons[SelectedBtn.Y][SelectedBtn.X].ID:=SzenenData^.ID;
         szenenverwaltung_formarray[length(szenenverwaltung_formarray)-1].Effektmodus:=false;
@@ -2801,11 +2812,12 @@ var
 	k:integer;
   isaudioscene:boolean;
 begin
-  if not mainform.UserAccessGranted(3, false) then exit;
-
+  // Zustand immer zurücksetzen - auch wenn die Benutzerrechte fehlen
   ssTouch:=false;
   BtnDown.Y:=-1;
   BtnDown.X:=-1;
+
+  if not mainform.UserAccessGranted(3, false) then exit;
 
   if ((OverBtn.Y>=zeilen.value) or (OverBtn.X>=spalten.value) or (OverBtn.X<0) or (OverBtn.Y<0)) then exit;
 
@@ -3716,6 +3728,10 @@ end;
 
 procedure Tkontrollpanel.StartTouchEvent(X, Y: integer);
 begin
+  // evtl. noch gedrückte, simulierte Maustaste der letzten Geste loslassen
+  if TouchLeftDownSent then
+    EndTouchEvent(X, Y);
+
   LastTouchEvent:=-1; // Start
 end;
 
@@ -3733,6 +3749,7 @@ begin
       begin
         //mouse_event(MOUSEEVENTF_ABSOLUTE or MOUSEEVENTF_MOVE, X, Y, 0, 0);
         mouse_event(MOUSEEVENTF_LEFTDOWN, X, Y, 0, 0);
+        TouchLeftDownSent:=true;
       end;
     end;
   end;
@@ -3747,10 +3764,16 @@ begin
     2: ; // ZOOM
     3: ; // ROTATE
     4: ; // 2-Finger-Tap
-    5: // Press + Tap -> MouseUp()
-    begin
-      mouse_event(MOUSEEVENTF_LEFTUP, X, Y, 0, 0);
-    end;
+    5: ; // Press + Tap -> MouseUp() siehe unten
+  end;
+
+  // Die simulierte linke Maustaste muss immer wieder losgelassen werden. LastTouchEvent kann zwischenzeitlich durch
+  // eine andere Geste überschrieben worden sein. Dann blieb die linke Maustaste systemweit gedrückt und das
+  // Programm ließ sich nur noch per Tastatur bedienen.
+  if TouchLeftDownSent then
+  begin
+    TouchLeftDownSent:=false;
+    mouse_event(MOUSEEVENTF_LEFTUP, X, Y, 0, 0);
   end;
 end;
 

@@ -31,7 +31,7 @@ var
 
 implementation
 
-uses PCDIMMER, geraetesteuerungfrm;
+uses PCDIMMER, geraetesteuerungfrm, DimmerEngine;
 
 {$R *.dfm}
 
@@ -53,15 +53,20 @@ end;
 procedure TDimmerkernelQueueForm.Timer1Timer(Sender: TObject);
 var
   i:integer;
+  Job:PDimmerKernelChannel;
+  Jobs:TEngineJobList;
 begin
-  // DimmerKernel mit Array
-  if length(mainform.DimmerkernelChannelArray)>1 then
+  // Mit einer Kopie arbeiten, da der Dimmerkernel in einem eigenen Thread läuft
+  mainform.Engine.CopyJobs(Jobs);
+  mainform.UIEngine.CopyJobs(Jobs);
+
+  if length(Jobs)>1 then
   begin
-    StringGrid1.RowCount:=length(mainform.DimmerkernelChannelArray)+1;
+    StringGrid1.RowCount:=length(Jobs)+1;
   end else
   begin
     StringGrid1.RowCount:=2;
-    if length(mainform.DimmerkernelChannelArray)=0 then
+    if length(Jobs)=0 then
     begin
       StringGrid1.Cells[0,1]:='';
       StringGrid1.Cells[1,1]:='';
@@ -69,34 +74,34 @@ begin
     end;
   end;
   try
-    if length(mainform.DimmerkernelChannelArray)=1 then
-      DimmerKernelQueueForm.Caption:='Dimmerkernel Queue ('+inttostr(length(mainform.DimmerkernelChannelArray))+' Job) ['+FloatToStrF(mainform.KernelLaufzeit*1000000, ffGeneral, 4, 2)+'us]'
+    if length(Jobs)=1 then
+      DimmerKernelQueueForm.Caption:='Dimmerkernel Queue ('+inttostr(length(Jobs))+' Job) ['+FloatToStrF(mainform.KernelLaufzeit*1000000, ffGeneral, 4, 2)+'us]'
     else
-      DimmerKernelQueueForm.Caption:='Dimmerkernel Queue ('+inttostr(length(mainform.DimmerkernelChannelArray))+' Jobs) ['+FloatToStrF(mainform.KernelLaufzeit*1000000, ffGeneral, 4, 2)+'us]';
-    for i:=0 to length(mainform.DimmerkernelChannelArray)-1 do
+      DimmerKernelQueueForm.Caption:='Dimmerkernel Queue ('+inttostr(length(Jobs))+' Jobs) ['+FloatToStrF(mainform.KernelLaufzeit*1000000, ffGeneral, 4, 2)+'us]';
+    for i:=0 to length(Jobs)-1 do
     begin
-      mainform.pDimmerChannel:=mainform.DimmerkernelChannelArray[i];
-      case mainform.pDimmerChannel.ChannelType of
+      Job:=@Jobs[i];
+      case Job.ChannelType of
         0:
         begin
-          StringGrid1.Cells[0,i+1]:='Dimmer: Fading Channel '+inttostr(mainform.pDimmerChannel.channel);
-          StringGrid1.Cells[1,i+1]:=inttostr(mainform.pDimmerChannel.channel_delay)+'ms ('+inttostr(round((255-abs(mainform.channel_value[mainform.pDimmerChannel.channel]-mainform.pDimmerChannel.channel_endvalue))/255*100))+'%)'+'   ['+floattostrf(mainform.channel_value_highresolution[mainform.pDimmerChannel.channel]/257, ffFixed, 15, 3)+' -> '+inttostr(mainform.channel_endvalue[mainform.pDimmerChannel.channel])+']';
-          StringGrid1.Cells[2,i+1]:=mainform.MillisecondsToTimeShort(Round(((mainform.pDimmerChannel.channel_fadetime) / (mainform.pDimmerChannel.channel_steps/mainform.pDimmerKernelChannel.channel_fadetime))*(abs(mainform.channel_value[mainform.pDimmerChannel.channel]-mainform.pDimmerChannel.channel_endvalue))));
+          StringGrid1.Cells[0,i+1]:='Dimmer: Fading Channel '+inttostr(Job.channel);
+          StringGrid1.Cells[1,i+1]:=inttostr(Job.channel_delay)+'ms ('+inttostr(round((255-abs(mainform.channel_value[Job.channel]-Job.channel_endvalue))/255*100))+'%)'+'   ['+floattostrf(mainform.channel_value_highresolution[Job.channel]/257, ffFixed, 15, 3)+' -> '+inttostr(mainform.channel_endvalue[Job.channel])+']';
+          StringGrid1.Cells[2,i+1]:=mainform.MillisecondsToTimeShort(Round(((Job.channel_fadetime) / (Job.channel_steps/Job.channel_fadetime))*(abs(mainform.channel_value[Job.channel]-Job.channel_endvalue))));
 
-//          (mainform.pDimmerChannel.channel_fadetime / mainform.pDimmerChannel.channel_steps)
-//          (255-abs(mainform.channel_value[mainform.pDimmerChannel.channel]-mainform.pDimmerChannel.channel_endvalue))
+//          (Job.channel_fadetime / Job.channel_steps)
+//          (255-abs(mainform.channel_value[Job.channel]-Job.channel_endvalue))
         end;
         1:
         begin
           StringGrid1.Cells[0,i+1]:=_('Audio: Volume');
-          StringGrid1.Cells[1,i+1]:=inttostr(round(mainform.pDimmerChannel.channel_increase/65535*100))+'%';
+          StringGrid1.Cells[1,i+1]:=inttostr(round(Job.channel_increase/65535*100))+'%';
           StringGrid1.Cells[2,i+1]:='-';
         end;
         2:
         begin
           StringGrid1.Cells[0,i+1]:=_('Befehl: Fading');
-          StringGrid1.Cells[1,i+1]:=inttostr(mainform.pDimmerChannel.channel_delay)+'ms ('+inttostr(round((255-abs(mainform.pDimmerChannel.CurrentValue-mainform.pDimmerChannel.channel_endvalue))/255*100))+'%)';
-          StringGrid1.Cells[2,i+1]:=mainform.MillisecondsToTimeShort(Round(((mainform.pDimmerChannel.channel_fadetime) / mainform.pDimmerChannel.channel_steps)*(abs(mainform.pDimmerChannel.CurrentValue-mainform.pDimmerChannel.channel_endvalue))));
+          StringGrid1.Cells[1,i+1]:=inttostr(Job.channel_delay)+'ms ('+inttostr(round((255-abs(Job.CurrentValue-Job.channel_endvalue))/255*100))+'%)';
+          StringGrid1.Cells[2,i+1]:=mainform.MillisecondsToTimeShort(Round(((Job.channel_fadetime) / Job.channel_steps)*(abs(Job.CurrentValue-Job.channel_endvalue))));
         end;
         else begin
           StringGrid1.Cells[0,i+1]:=_('Error');

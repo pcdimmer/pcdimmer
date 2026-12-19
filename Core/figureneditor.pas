@@ -329,7 +329,7 @@ begin
             Punktselektiert:=i;
             ListBox1.Items.Delete(i);
             // Alle späteren Punkte um eine Position nach vorne holen
-            for k:=i to length(mainform.Figuren[Combobox1.ItemIndex].posx)-1 do
+            for k:=i to length(mainform.Figuren[Combobox1.ItemIndex].posx)-2 do
             begin
               mainform.Figuren[Combobox1.ItemIndex].posx[k]:=mainform.Figuren[Combobox1.ItemIndex].posx[k+1];
               mainform.Figuren[Combobox1.ItemIndex].posy[k]:=mainform.Figuren[Combobox1.ItemIndex].posy[k+1];

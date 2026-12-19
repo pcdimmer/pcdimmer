@@ -860,6 +860,7 @@ begin
         end;
       end;
     end;
+    LReg.Free;
 	end;
 end;
 

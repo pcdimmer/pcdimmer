@@ -226,6 +226,7 @@ begin
 	    end;
 	  end;
 	  LReg.CloseKey;
+	  LReg.Free;
   end;
 end;
 
@@ -288,6 +289,7 @@ begin
     end;
   end;
   LReg.CloseKey;
+  LReg.Free;
 
 	leistungssteuerung.ClientHeight:=55;
 

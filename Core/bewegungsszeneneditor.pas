@@ -1466,8 +1466,13 @@ begin
     szenenverwaltung_formarray[length(szenenverwaltung_formarray)-1]:=Tszenenverwaltungform.Create(self);
     if (szenenverwaltung_formarray[length(szenenverwaltung_formarray)-1].showmodal=mrOK) then
     begin
-      if szenenverwaltung_formarray[length(szenenverwaltung_formarray)-1].VST.SelectedCount=0 then exit;
-      SzenenData:=szenenverwaltung_formarray[length(szenenverwaltung_formarray)-1].VST.GetNodeData(szenenverwaltung_formarray[length(szenenverwaltung_formarray)-1].VST.FocusedNode);
+      if szenenverwaltung_formarray[length(szenenverwaltung_formarray)-1].VST.SelectedCount=0 then
+      begin
+        szenenverwaltung_formarray[length(szenenverwaltung_formarray)-1].Free;
+        setlength(szenenverwaltung_formarray,length(szenenverwaltung_formarray)-1);
+        exit;
+      end;
+      SzenenData:=szenenverwaltung_formarray[length(szenenverwaltung_formarray)-1].VST.GetNodeData(szenenverwaltung_formarray[length(szenenverwaltung_formarray)-1].VST.GetFirstSelected(false));
 
       setlength(mainform.AktuelleBewegungsszene.Devices[i].Szenen[Data^.ChannelInDevice],length(mainform.AktuelleBewegungsszene.Devices[i].Szenen[Data^.ChannelInDevice])+1);
       mainform.AktuelleBewegungsszene.Devices[i].Szenen[Data^.ChannelInDevice][length(mainform.AktuelleBewegungsszene.Devices[i].Szenen[Data^.ChannelInDevice])-1].ID:=SzenenData^.ID;
@@ -1536,8 +1541,13 @@ begin
     szenenverwaltung_formarray[length(szenenverwaltung_formarray)-1].Positionselection:=mainform.AktuelleBewegungsszene.Devices[i].Szenen[Data^.ChannelInDevice][SceneList.Row-1].ID;
       if (szenenverwaltung_formarray[length(szenenverwaltung_formarray)-1].showmodal=mrOK) then
       begin
-        if szenenverwaltung_formarray[length(szenenverwaltung_formarray)-1].VST.SelectedCount=0 then exit;
-        SzenenData:=szenenverwaltung_formarray[length(szenenverwaltung_formarray)-1].VST.GetNodeData(szenenverwaltung_formarray[length(szenenverwaltung_formarray)-1].VST.FocusedNode);
+        if szenenverwaltung_formarray[length(szenenverwaltung_formarray)-1].VST.SelectedCount=0 then
+        begin
+          szenenverwaltung_formarray[length(szenenverwaltung_formarray)-1].Free;
+          setlength(szenenverwaltung_formarray,length(szenenverwaltung_formarray)-1);
+          exit;
+        end;
+        SzenenData:=szenenverwaltung_formarray[length(szenenverwaltung_formarray)-1].VST.GetNodeData(szenenverwaltung_formarray[length(szenenverwaltung_formarray)-1].VST.GetFirstSelected(false));
 
         mainform.AktuelleBewegungsszene.Devices[i].Szenen[Data^.ChannelInDevice][SceneList.Row-1].ID:=SzenenData^.ID;
         mainform.AktuelleBewegungsszene.Devices[i].Szenen[Data^.ChannelInDevice][SceneList.Row-1].Name:=SzenenData^.Caption;

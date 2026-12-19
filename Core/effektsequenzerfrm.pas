@@ -242,6 +242,10 @@ type
     ExpandedNodes:array of boolean;
     SelectedNodes:array of array of boolean;
     FileStream:TFileStream;
+    procedure MoveSelectedStep(Direction: integer);
+    procedure MoveSelectedEffect(Direction: integer);
+    function IsValidEffect(Effect:integer):boolean;
+    function IsValidStep(Effect, Step:integer):boolean;
   public
     { Public-Deklarationen }
     RefreshGUI:boolean;
@@ -258,6 +262,9 @@ type
     procedure OpenFile(filename: string);
     procedure SaveFile(filename: string);
     procedure RefreshTreeView;
+    procedure SwapEffectSteps(Effect, Step1, Step2:integer);
+    procedure SwapEffects(Effect1, Effect2:integer);
+    procedure DeleteEffect(Index:integer);
   end;
 
 var
@@ -430,154 +437,76 @@ begin
 end;
 
 procedure Teffektsequenzer.movestepupbtnClick(Sender: TObject);
-var
-  Data: PTreeData;
-  oldtext,olddesc:string;
-  newtext,newdesc:string;
-  aktuellereffekt,aktuellereffektschritt:integer;
-  Old, New:PTreeData;
 begin
   if not mainform.UserAccessGranted(1) then exit;
 
+  MoveSelectedStep(-1);
+end;
+
+// Verschiebt den fokussierten Effektschritt um eine Position (Direction: -1=nach oben, +1=nach unten)
+procedure Teffektsequenzer.MoveSelectedStep(Direction: integer);
+var
+  Data, Old, New: PTreeData;
+  effekt, schritt, neuerschritt, nodeindex:integer;
+  tempcaption, tempdesc:string;
+  NewNode:PVirtualNode;
+begin
   if VST.SelectedCount=0 then exit;
   if not Assigned(VST.FocusedNode) then exit;
   Data:=VST.GetNodeData(VST.FocusedNode);
+  if (not Assigned(Data)) or (Data^.NodeType<>1) then exit;
 
-  aktuellereffekt:=Data^.Effektnummer;
-  aktuellereffektschritt:=Data^.Position;
-  mainform.AktuellerEffekt[aktuellereffekt].Aktiv:=false;
+  effekt:=Data^.Effektnummer;
+  schritt:=Data^.Position;
+  neuerschritt:=schritt+Direction;
+  nodeindex:=Data^.EffektnummerInTree;
 
-  oldtext:=mainform.Effektsequenzereffekte[aktuellereffekt].Effektschritte[aktuellereffektschritt].Name;
-  olddesc:=mainform.Effektsequenzereffekte[aktuellereffekt].Effektschritte[aktuellereffektschritt].Beschreibung;
-  newtext:=mainform.Effektsequenzereffekte[aktuellereffekt].Effektschritte[aktuellereffektschritt-1].Name;
-  newdesc:=mainform.Effektsequenzereffekte[aktuellereffekt].Effektschritte[aktuellereffektschritt-1].Beschreibung;
+  if (not IsValidStep(effekt, schritt)) or (not IsValidStep(effekt, neuerschritt)) then exit;
 
-  // Array um eins erhöhen
-  setlength(mainform.Effektsequenzereffekte[aktuellereffekt].Effektschritte,length(mainform.Effektsequenzereffekte[aktuellereffekt].Effektschritte)+1);
+  mainform.AktuellerEffekt[effekt].Aktiv:=false;
+  SwapEffectSteps(effekt, schritt, neuerschritt);
 
-  // Obere Arrayposition in letztes Element kopieren
-  CopyEffectStep(aktuellereffekt, aktuellereffektschritt-1, aktuellereffekt, length(mainform.Effektsequenzereffekte[aktuellereffekt].Effektschritte)-1, false);
-
-  // Aktuelles Element eine Position nach oben kopieren
-  CopyEffectStep(aktuellereffekt, aktuellereffektschritt, aktuellereffekt, aktuellereffektschritt-1, false);
-
-  // Letzte Position auf aktuelle Position kopieren
-  CopyEffectStep(aktuellereffekt, length(mainform.Effektsequenzereffekte[aktuellereffekt].Effektschritte)-1, aktuellereffekt, aktuellereffektschritt, false);
-
-  // Array um eins kürzen
-  setlength(mainform.Effektsequenzereffekte[aktuellereffekt].Effektschritte,length(mainform.Effektsequenzereffekte[aktuellereffekt].Effektschritte)-1);
-
-  if TabControl1.TabIndex=0 then
+  if (nodeindex<0) or (nodeindex>=length(VSTEffektNodes)) or
+    (schritt>=length(VSTEffektNodes[nodeindex])) or (neuerschritt>=length(VSTEffektNodes[nodeindex])) then
   begin
-    Old:=VST.GetNodeData(VSTEffektNodes[Data^.EffektnummerInTree][Data^.Position]);
-    New:=VST.GetNodeData(VSTEffektNodes[Data^.EffektnummerInTree][Data^.Position-1]);
-
-    Old^.Caption:=newtext;
-    Old^.Beschreibung:=newdesc;
-    New^.Caption:=oldtext;
-    New^.Beschreibung:=olddesc;
-    VST.SelectAll(false);
-    VST.InvertSelection(false);
-    VST.FocusedNode:=VSTEffektNodes[New^.Effektnummer][New^.Position];
-    VST.Selected[VSTEffektNodes[New^.Effektnummer][New^.Position]]:=true;
-  end else
-  begin
-//    RefreshTreeView;
-    Old:=VST.GetNodeData(VSTEffektNodes[Data^.EffektnummerInTree][Data^.Position]);
-    New:=VST.GetNodeData(VSTEffektNodes[Data^.EffektnummerInTree][Data^.Position-1]);
-
-    Old^.Caption:=newtext;
-    Old^.Beschreibung:=newdesc;
-    New^.Caption:=oldtext;
-    New^.Beschreibung:=olddesc;
-    VST.SelectAll(false);
-    VST.InvertSelection(false);
-    VST.FocusedNode:=VSTEffektNodes[New^.EffektnummerInTree][New^.Position];
-    VST.Selected[VSTEffektNodes[New^.EffektnummerInTree][New^.Position]]:=true;
+    // Baum passt nicht mehr zu den Daten -> neu aufbauen
+    RefreshTreeView;
+    checkbuttons;
+    exit;
   end;
-  
+
+  NewNode:=VSTEffektNodes[nodeindex][neuerschritt];
+  Old:=VST.GetNodeData(VSTEffektNodes[nodeindex][schritt]);
+  New:=VST.GetNodeData(NewNode);
+
+  tempcaption:=Old^.Caption;
+  tempdesc:=Old^.Beschreibung;
+  Old^.Caption:=New^.Caption;
+  Old^.Beschreibung:=New^.Beschreibung;
+  New^.Caption:=tempcaption;
+  New^.Beschreibung:=tempdesc;
+
+  VST.ClearSelection;
+  VST.FocusedNode:=NewNode;
+  VST.Selected[NewNode]:=true;
+  VST.Refresh;
+
   checkbuttons;
 end;
 
 procedure Teffektsequenzer.movestepdownbtnClick(Sender: TObject);
-var
-  Data: PTreeData;
-  oldtext,olddesc:string;
-  newtext,newdesc:string;
-  aktuellereffekt,aktuellereffektschritt:integer;
-  Old, New:PTreeData;
 begin
   if not mainform.UserAccessGranted(1) then exit;
 
-  if VST.SelectedCount=0 then exit;
-  if not Assigned(VST.FocusedNode) then exit;
-  Data:=VST.GetNodeData(VST.FocusedNode);
-
-  aktuellereffekt:=Data^.Effektnummer;
-  aktuellereffektschritt:=Data^.Position;
-  mainform.AktuellerEffekt[aktuellereffekt].Aktiv:=false;
-
-  oldtext:=mainform.Effektsequenzereffekte[aktuellereffekt].Effektschritte[aktuellereffektschritt].Name;
-  olddesc:=mainform.Effektsequenzereffekte[aktuellereffekt].Effektschritte[aktuellereffektschritt].Beschreibung;
-  newtext:=mainform.Effektsequenzereffekte[aktuellereffekt].Effektschritte[aktuellereffektschritt+1].Name;
-  newdesc:=mainform.Effektsequenzereffekte[aktuellereffekt].Effektschritte[aktuellereffektschritt+1].Beschreibung;
-
-  // Array um eins erhöhen
-  setlength(mainform.Effektsequenzereffekte[aktuellereffekt].Effektschritte,length(mainform.Effektsequenzereffekte[aktuellereffekt].Effektschritte)+1);
-
-  // Untere Arrayposition in letztes Element kopieren
-  CopyEffectStep(aktuellereffekt, aktuellereffektschritt+1, aktuellereffekt, length(mainform.Effektsequenzereffekte[aktuellereffekt].Effektschritte)-1, false);
-
-  // Aktuelles Element eine Position nach unten kopieren
-  CopyEffectStep(aktuellereffekt, aktuellereffektschritt, aktuellereffekt, aktuellereffektschritt+1, false);
-
-  // Letzte Position auf aktuelle Position kopieren
-  CopyEffectStep(aktuellereffekt, length(mainform.Effektsequenzereffekte[aktuellereffekt].Effektschritte)-1, aktuellereffekt, aktuellereffektschritt, false);
-
-  // Array um eins kürzen
-  setlength(mainform.Effektsequenzereffekte[aktuellereffekt].Effektschritte,length(mainform.Effektsequenzereffekte[aktuellereffekt].Effektschritte)-1);
-
-
-  if TabControl1.TabIndex=0 then
-  begin
-    Old:=VST.GetNodeData(VSTEffektNodes[Data^.EffektnummerInTree][Data^.Position]);
-    New:=VST.GetNodeData(VSTEffektNodes[Data^.EffektnummerInTree][Data^.Position+1]);
-
-    Old^.Caption:=newtext;
-    Old^.Beschreibung:=newdesc;
-    New^.Caption:=oldtext;
-    New^.Beschreibung:=olddesc;
-
-    VST.SelectAll(false);
-    VST.InvertSelection(false);
-    VST.FocusedNode:=VSTEffektNodes[New^.Effektnummer][New^.Position];
-    VST.Selected[VSTEffektNodes[New^.Effektnummer][New^.Position]]:=true;
-  end else
-  begin
-    //RefreshTreeView;
-    Old:=VST.GetNodeData(VSTEffektNodes[Data^.EffektnummerInTree][Data^.Position]);
-    New:=VST.GetNodeData(VSTEffektNodes[Data^.EffektnummerInTree][Data^.Position+1]);
-
-    Old^.Caption:=newtext;
-    Old^.Beschreibung:=newdesc;
-    New^.Caption:=oldtext;
-    New^.Beschreibung:=olddesc;
-
-    VST.SelectAll(false);
-    VST.InvertSelection(false);
-    VST.FocusedNode:=VSTEffektNodes[New^.EffektnummerInTree][New^.Position];
-    VST.Selected[VSTEffektNodes[New^.EffektnummerInTree][New^.Position]]:=true;
-  end;
-
-  checkbuttons;
+  MoveSelectedStep(1);
 end;
 
 procedure Teffektsequenzer.deleteeffectbtnClick(Sender: TObject);
 var
   Data: PTreeData;
-  i,Differenz:integer;
+  i:integer;
   TempNode:PVirtualNode;
-  SomethingDeleted:boolean;
+  EffectsToDelete:array of boolean;
 begin
   if not mainform.UserAccessGranted(1) then exit;
 
@@ -586,73 +515,50 @@ begin
   // Effekt anhalten, falls er läuft
   Button4Click(Button4);
 
-  SomethingDeleted:=false;
-  Differenz:=0;
+  // Erst alle betroffenen Effekte (bzw. die Effekte der markierten Effektschritte) sammeln...
+  setlength(EffectsToDelete, length(mainform.Effektsequenzereffekte));
   TempNode:=VST.GetFirst;
   while Assigned(TempNode) do
   begin
     if VST.Selected[TempNode] then
     begin
       Data:=VST.GetNodeData(TempNode);
-
-      if (length(mainform.Effektsequenzereffekte)>1) and ((Data^.Effektnummer-Differenz)<length(mainform.Effektsequenzereffekte)-1) then
-      for i:=Data^.Effektnummer-Differenz to length(mainform.Effektsequenzereffekte)-2 do
-      begin
-        CopyEffect(i+1,i, true);
-      end;
-
-      if (Data^.NodeType=1) then
-      begin
-        // Effektschritt
-        VST.DeleteNode(TempNode.Parent);
-      end else
-      begin
-        // Effektknoten
-        VST.DeleteNode(TempNode);
-      end;
-
-      Differenz:=Differenz+1;
-      SomethingDeleted:=true;
-      setlength(mainform.Effektsequenzereffekte,length(mainform.Effektsequenzereffekte)-1);
+      if IsValidEffect(Data^.Effektnummer) then
+        EffectsToDelete[Data^.Effektnummer]:=true;
     end;
-
-    if SomethingDeleted then
-    begin
-      SomethingDeleted:=false;
-      TempNode:=VST.GetFirst;
-    end else
-    begin
-      TempNode:=VST.GetNext(TempNode);
-    end;
+    TempNode:=VST.GetNext(TempNode);
   end;
-  RefreshTreeView;
+
+  // ...dann den Baum leeren, damit kein Knoten mehr auf gelöschte Effekte zeigt...
+  VST.BeginUpdate;
+  try
+    VST.ClearSelection;
+    VST.FocusedNode:=nil;
+
+    // ...und von hinten nach vorne löschen, damit die Indizes gültig bleiben
+    for i:=length(EffectsToDelete)-1 downto 0 do
+      if EffectsToDelete[i] then
+        DeleteEffect(i);
+
+    RefreshTreeView;
+  finally
+    VST.EndUpdate;
+  end;
+
   checkbuttons;
   mainform.EffectsChanged;
-
-{
-  Data:=VST.GetNodeData(VST.FocusedNode);
-
-  if (length(mainform.Effektsequenzereffekte)>1) and (Data^.Effektnummer<length(mainform.Effektsequenzereffekte)-1) then
-  for i:=Data^.Effektnummer to length(mainform.Effektsequenzereffekte)-2 do
-  begin
-    CopyEffect(i+1,i, true);
-  end;
-  setlength(mainform.Effektsequenzereffekte,length(mainform.Effektsequenzereffekte)-1);
-
-  RefreshTreeView;
-  checkbuttons;
-
-  mainform.EffectsChanged;
-}
 end;
 
 procedure Teffektsequenzer.deletestepbtnClick(Sender: TObject);
+type
+  TStepToDelete = record
+    Effekt, Schritt:integer;
+  end;
 var
   i,j:integer;
-//  oldindex:integer;
-//  oldparentindex:integer;
+  Data:PTreeData;
   TempNode:PVirtualNode;
-  NodeToDelete:array of PTreeData;
+  StepsToDelete:array of TStepToDelete;
 begin
   if not mainform.UserAccessGranted(1) then exit;
 
@@ -661,37 +567,51 @@ begin
   // Effekt anhalten, falls er läuft
   Button4Click(Button4);
 
+  // Nur Effektschritte berücksichtigen (Effekte ohne Schritte haben ebenfalls keine Unterelemente)
   TempNode:=VST.GetFirst;
   while Assigned(TempNode) do
   begin
-    if VST.Selected[TempNode] and (TempNode.ChildCount=0) then
+    if VST.Selected[TempNode] then
     begin
-      setlength(NodeToDelete, length(NodeToDelete)+1);
-      NodeToDelete[length(NodeToDelete)-1]:=VST.GetNodeData(TempNode);
+      Data:=VST.GetNodeData(TempNode);
+      if (Data^.NodeType=1) and IsValidStep(Data^.Effektnummer, Data^.Position) then
+      begin
+        setlength(StepsToDelete, length(StepsToDelete)+1);
+        StepsToDelete[length(StepsToDelete)-1].Effekt:=Data^.Effektnummer;
+        StepsToDelete[length(StepsToDelete)-1].Schritt:=Data^.Position;
+      end;
     end;
     TempNode:=VST.GetNext(TempNode);
   end;
 
-//  Data:=VST.GetNodeData(VST.FocusedNode);
-//  NodeToDelete:=VST.FocusedNode;
+  if length(StepsToDelete)=0 then exit;
 
-  for j:=0 to length(NodeToDelete)-1 do
-  begin
-    mainform.AktuellerEffekt[NodeToDelete[j]^.Effektnummer].Aktiv:=false;
-    if length(mainform.Effektsequenzereffekte[NodeToDelete[j]^.Effektnummer].Effektschritte)>1 then
+  VST.BeginUpdate;
+  try
+    VST.ClearSelection;
+    VST.FocusedNode:=nil;
+
+    // Die Schritte eines Effektes liegen in aufsteigender Reihenfolge vor. Daher von hinten nach vorne löschen,
+    // damit die gesammelten Positionen gültig bleiben.
+    for j:=length(StepsToDelete)-1 downto 0 do
     begin
-      for i:=NodeToDelete[j]^.Position to length(mainform.Effektsequenzereffekte[NodeToDelete[j]^.Effektnummer].Effektschritte)-2 do
+      if IsValidStep(StepsToDelete[j].Effekt, StepsToDelete[j].Schritt) then
       begin
-        CopyEffectStep(NodeToDelete[j]^.Effektnummer, i+1, NodeToDelete[j]^.Effektnummer, i, false);
-        VSTEffektNodes[NodeToDelete[j]^.EffektnummerInTree][i]:=VSTEffektNodes[NodeToDelete[j]^.EffektnummerInTree][i+1];
+        mainform.AktuellerEffekt[StepsToDelete[j].Effekt].Aktiv:=false;
+        mainform.AktuellerEffekt[StepsToDelete[j].Effekt].AktuellerSchritt:=0;
+
+        for i:=StepsToDelete[j].Schritt to length(mainform.Effektsequenzereffekte[StepsToDelete[j].Effekt].Effektschritte)-2 do
+          mainform.Effektsequenzereffekte[StepsToDelete[j].Effekt].Effektschritte[i]:=mainform.Effektsequenzereffekte[StepsToDelete[j].Effekt].Effektschritte[i+1];
+        setlength(mainform.Effektsequenzereffekte[StepsToDelete[j].Effekt].Effektschritte, length(mainform.Effektsequenzereffekte[StepsToDelete[j].Effekt].Effektschritte)-1);
       end;
     end;
-    setlength(mainform.Effektsequenzereffekte[NodeToDelete[j]^.Effektnummer].Effektschritte,length(mainform.Effektsequenzereffekte[NodeToDelete[j]^.Effektnummer].Effektschritte)-1);
-    setlength(VSTEffektNodes[NodeToDelete[j]^.EffektnummerInTree],length(VSTEffektNodes[NodeToDelete[j]^.EffektnummerInTree])-1);
-  end;
-  deletestepbtn.Enabled:=false;
+    deletestepbtn.Enabled:=false;
 
-  RefreshTreeView;
+    RefreshTreeView;
+  finally
+    VST.EndUpdate;
+  end;
+
   checkbuttons;
 end;
 
@@ -880,7 +800,7 @@ var
 begin
   if not mainform.UserAccessGranted(1) then exit;
 
-  if VST.SelectedCount=1 then
+  if (VST.SelectedCount=1) and Assigned(VST.FocusedNode) then
   begin
     Data:=VST.GetNodeData(VST.FocusedNode);
     mainform.Effektsequenzereffekte[Data^.Effektnummer].Effektschritte[Data^.Position].Name:=edit5.Text;
@@ -978,12 +898,12 @@ begin
   begin
 {
     Data:=VST.GetNodeData(VST.FocusedNode);
-    mainform.Effektsequenzereffekte[Data^.Effektnummer].AnzahlderDurchlaufe:=strtoint(Edit7.text);
+    mainform.Effektsequenzereffekte[Data^.Effektnummer].AnzahlderDurchlaufe:=StrToIntDef(Edit7.text,mainform.Effektsequenzereffekte[Data^.Effektnummer].AnzahlderDurchlaufe);
 }
-    if VST.SelectedCount=1 then
+    if (VST.SelectedCount=1) and Assigned(VST.FocusedNode) then
     begin
       Data:=VST.GetNodeData(VST.FocusedNode);
-      mainform.Effektsequenzereffekte[Data^.Effektnummer].AnzahlderDurchlaufe:=strtoint(Edit7.text);
+      mainform.Effektsequenzereffekte[Data^.Effektnummer].AnzahlderDurchlaufe:=StrToIntDef(Edit7.text,mainform.Effektsequenzereffekte[Data^.Effektnummer].AnzahlderDurchlaufe);
     end else
     begin
       for i:=0 to length(VSTEffektNodes)-1 do
@@ -991,7 +911,7 @@ begin
       if VST.Selected[VSTEffektNodes[i][j]] or VST.Selected[VSTEffektNodes[i][j].Parent] then
       begin
         Data:=VST.GetNodeData(VSTEffektNodes[i][j]);
-        mainform.Effektsequenzereffekte[Data^.Effektnummer].AnzahlderDurchlaufe:=strtoint(Edit7.text);
+        mainform.Effektsequenzereffekte[Data^.Effektnummer].AnzahlderDurchlaufe:=StrToIntDef(Edit7.text,mainform.Effektsequenzereffekte[Data^.Effektnummer].AnzahlderDurchlaufe);
       end;
     end;
   end;
@@ -1069,78 +989,129 @@ end;
 procedure Teffektsequenzer.RefreshTreeView;
 var
   Data: PTreeData;
-  i,j:integer;
+  i,j,k,old:integer;
+  oldeffectid:array of TGUID;
   expanded:array of boolean;
+  rootselected:array of boolean;
   selected:array of array of boolean;
+  HasFocus:boolean;
+  FocusID:TGUID;
+  FocusStep:integer;
 begin
   VST.BeginUpdate;
-
-  setlength(expanded, length(VSTRootNodes));
-  setlength(selected, length(VSTEffektNodes));
-  for i:=0 to length(VSTRootNodes)-1 do
-  begin
-    expanded[i]:=VST.Expanded[VSTRootNodes[i]];
-
-    setlength(selected[i], length(VSTEffektNodes[i]));
-    for j:=0 to length(selected[i])-1 do
+  try
+    // Zustand anhand der Effekt-ID merken (nicht anhand des Index, da sich dieser durch Löschen, Sortieren und
+    // Verschieben ändern kann)
+    setlength(oldeffectid, length(VSTRootNodes));
+    setlength(expanded, length(VSTRootNodes));
+    setlength(rootselected, length(VSTRootNodes));
+    setlength(selected, length(VSTRootNodes));
+    for i:=0 to length(VSTRootNodes)-1 do
     begin
-      selected[i][j]:=VST.Selected[VSTEffektNodes[i][j]];
+      Data:=VST.GetNodeData(VSTRootNodes[i]);
+      oldeffectid[i]:=Data^.ID;
+      expanded[i]:=VST.Expanded[VSTRootNodes[i]];
+      rootselected[i]:=VST.Selected[VSTRootNodes[i]];
+
+      if i<length(VSTEffektNodes) then
+      begin
+        setlength(selected[i], length(VSTEffektNodes[i]));
+        for j:=0 to length(selected[i])-1 do
+          selected[i][j]:=VST.Selected[VSTEffektNodes[i][j]];
+      end;
     end;
-  end;
 
-  VST.Clear;
-  VST.NodeDataSize:=sizeof(TTreeData);
-  setlength(VSTRootNodes,0);
-  setlength(VSTEffektNodes,0);
-
-  for i:=0 to length(mainform.Effektsequenzereffekte)-1 do
-  if (mainform.effektsequenzereffekte[i].TabPosition=Tabcontrol1.TabIndex) or (TabControl1.TabIndex=0) then
-  begin
-    setlength(VSTRootNodes, length(VSTRootNodes)+1);
-    setlength(VSTEffektNodes, length(VSTEffektNodes)+1);
-
-    VSTRootNodes[length(VSTRootNodes)-1]:=VST.AddChild(nil);
-    Data:=VST.GetNodeData(VSTRootNodes[length(VSTRootNodes)-1]);
-    Data^.NodeType:=0;
-    Data^.Caption:=mainform.Effektsequenzereffekte[i].Name;
-    Data^.Beschreibung:=mainform.Effektsequenzereffekte[i].Beschreibung;
-    Data^.Effektnummer:=i;
-    Data^.EffektnummerInTree:=length(VSTRootNodes)-1;
-    Data^.Position:=i;
-    Data^.ID:=mainform.Effektsequenzereffekte[i].ID;
-
-    for j:=0 to length(mainform.Effektsequenzereffekte[i].Effektschritte)-1 do
+    HasFocus:=false;
+    FocusStep:=-1;
+    if Assigned(VST.FocusedNode) then
     begin
-      setlength(VSTEffektNodes[length(VSTRootNodes)-1],length(VSTEffektNodes[length(VSTRootNodes)-1])+1);
+      Data:=VST.GetNodeData(VST.FocusedNode);
+      if Assigned(Data) then
+      begin
+        HasFocus:=true;
+        FocusID:=Data^.ID;
+        if Data^.NodeType=1 then
+          FocusStep:=Data^.Position;
+      end;
+    end;
 
-      VSTEffektNodes[length(VSTRootNodes)-1][j]:=VST.AddChild(VSTRootNodes[length(VSTRootNodes)-1]);
-      Data:=VST.GetNodeData(VSTEffektNodes[length(VSTRootNodes)-1][j]);
-      Data^.NodeType:=1;
-      Data^.Caption:=mainform.Effektsequenzereffekte[i].Effektschritte[j].Name;
-      Data^.Beschreibung:=mainform.Effektsequenzereffekte[i].Effektschritte[j].Beschreibung;
+    // Die Arrays vor dem Baum leeren, damit währenddessen ausgelöste Ereignisse keine ungültigen Knoten vorfinden
+    setlength(VSTRootNodes,0);
+    setlength(VSTEffektNodes,0);
+    VST.Clear;
+    VST.NodeDataSize:=sizeof(TTreeData);
+
+    for i:=0 to length(mainform.Effektsequenzereffekte)-1 do
+    if (mainform.effektsequenzereffekte[i].TabPosition=Tabcontrol1.TabIndex) or (TabControl1.TabIndex<=0) then
+    begin
+      k:=length(VSTRootNodes);
+      setlength(VSTRootNodes, k+1);
+      setlength(VSTEffektNodes, k+1);
+
+      VSTRootNodes[k]:=VST.AddChild(nil);
+      Data:=VST.GetNodeData(VSTRootNodes[k]);
+      Data^.NodeType:=0;
+      Data^.Caption:=mainform.Effektsequenzereffekte[i].Name;
+      Data^.Beschreibung:=mainform.Effektsequenzereffekte[i].Beschreibung;
       Data^.Effektnummer:=i;
-      Data^.EffektnummerInTree:=length(VSTRootNodes)-1;
-      Data^.Position:=j;
+      Data^.EffektnummerInTree:=k;
+      Data^.Position:=i;
       Data^.ID:=mainform.Effektsequenzereffekte[i].ID;
+
+      setlength(VSTEffektNodes[k], length(mainform.Effektsequenzereffekte[i].Effektschritte));
+      for j:=0 to length(mainform.Effektsequenzereffekte[i].Effektschritte)-1 do
+      begin
+        VSTEffektNodes[k][j]:=VST.AddChild(VSTRootNodes[k]);
+        Data:=VST.GetNodeData(VSTEffektNodes[k][j]);
+        Data^.NodeType:=1;
+        Data^.Caption:=mainform.Effektsequenzereffekte[i].Effektschritte[j].Name;
+        Data^.Beschreibung:=mainform.Effektsequenzereffekte[i].Effektschritte[j].Beschreibung;
+        Data^.Effektnummer:=i;
+        Data^.EffektnummerInTree:=k;
+        Data^.Position:=j;
+        Data^.ID:=mainform.Effektsequenzereffekte[i].ID;
+      end;
     end;
-  end;
 
-//  VST.Sort(nil, 0, sdAscending);
-
-  setlength(expanded, length(VSTEffektNodes));
-  setlength(selected, length(VSTEffektNodes));
-  for i:=0 to length(VSTEffektNodes)-1 do
-	begin
-    VST.Expanded[VSTRootNodes[i]]:=expanded[i];
-
-    setlength(selected[i], length(VSTEffektNodes[i]));
-    for j:=0 to length(selected[i])-1 do
+    // Zustand wiederherstellen
+    for i:=0 to length(VSTRootNodes)-1 do
     begin
-      VST.Selected[VSTEffektNodes[i][j]]:=selected[i][j];
-    end;
-  end;
+      Data:=VST.GetNodeData(VSTRootNodes[i]);
 
-  VST.EndUpdate;
+      old:=-1;
+      for k:=0 to length(oldeffectid)-1 do
+      begin
+        if IsEqualGUID(oldeffectid[k], Data^.ID) then
+        begin
+          old:=k;
+          break;
+        end;
+      end;
+
+      // Fokus ebenfalls wiederherstellen, da viele Funktionen mit dem fokussierten Knoten arbeiten
+      if HasFocus and IsEqualGUID(FocusID, Data^.ID) then
+      begin
+        if (FocusStep>=0) and (FocusStep<length(VSTEffektNodes[i])) then
+          VST.FocusedNode:=VSTEffektNodes[i][FocusStep]
+        else
+          VST.FocusedNode:=VSTRootNodes[i];
+      end;
+
+      if old>-1 then
+      begin
+        VST.Expanded[VSTRootNodes[i]]:=expanded[old];
+        if rootselected[old] then
+          VST.Selected[VSTRootNodes[i]]:=true;
+
+        for j:=0 to length(VSTEffektNodes[i])-1 do
+          if j<length(selected[old]) then
+            if selected[old][j] then
+              VST.Selected[VSTEffektNodes[i][j]]:=true;
+      end;
+    end;
+  finally
+    VST.EndUpdate;
+  end;
 end;
 
 procedure Teffektsequenzer.EditBtnClick(Sender: TObject);
@@ -1157,7 +1128,13 @@ begin
 
   Data:=VST.GetNodeData(VST.FocusedNode);
 
-  if (Sender=EditBtn) and Assigned(Data) then
+  // Nur Effektschritte können bearbeitet werden
+  if (not Assigned(Data)) or (Data^.NodeType<>1) or (not IsValidStep(Data^.Effektnummer, Data^.Position)) then exit;
+
+  // zu jedem Befehl gehört genau ein Eintrag in Befehlswerte
+  setlength(mainform.Effektsequenzereffekte[Data^.Effektnummer].Effektschritte[Data^.Position].Befehlswerte, length(mainform.Effektsequenzereffekte[Data^.Effektnummer].Effektschritte[Data^.Position].Befehle));
+
+  if (Sender=EditBtn) then
   begin
     if mainform.Effektsequenzereffekte[Data^.Effektnummer].Effektschritte[Data^.Position].Typ=1 then
     begin
@@ -1171,22 +1148,27 @@ begin
 
       if szenenverwaltung_formarray[length(szenenverwaltung_formarray)-1].ShowModal=mrOK then
       begin
-        if szenenverwaltung_formarray[length(szenenverwaltung_formarray)-1].VST.SelectedCount=0 then exit;
-        SzenenData:=szenenverwaltung_formarray[length(szenenverwaltung_formarray)-1].VST.GetNodeData(szenenverwaltung_formarray[length(szenenverwaltung_formarray)-1].VST.FocusedNode);
+        if szenenverwaltung_formarray[length(szenenverwaltung_formarray)-1].VST.SelectedCount=0 then
+        begin
+          szenenverwaltung_formarray[length(szenenverwaltung_formarray)-1].Free;
+          setlength(szenenverwaltung_formarray,length(szenenverwaltung_formarray)-1);
+          exit;
+        end;
+        SzenenData:=szenenverwaltung_formarray[length(szenenverwaltung_formarray)-1].VST.GetNodeData(szenenverwaltung_formarray[length(szenenverwaltung_formarray)-1].VST.GetFirstSelected(false));
 
         setlength(mainform.Effektsequenzereffekte[Data^.Effektnummer].Effektschritte[Data^.Position].IDs,1);
         mainform.Effektsequenzereffekte[Data^.Effektnummer].Effektschritte[Data^.Position].IDs[0]:=SzenenData^.ID;
         mainform.Effektsequenzereffekte[Data^.Effektnummer].Effektschritte[Data^.Position].Name:=mainform.GetSceneInfo2(SzenenData^.ID,'name');
         mainform.Effektsequenzereffekte[Data^.Effektnummer].Effektschritte[Data^.Position].beschreibung:=mainform.GetSceneInfo2(SzenenData^.ID,'desc');
 
-        szenenverwaltung_formarray[length(szenenverwaltung_formarray)-1].Free;
-        setlength(szenenverwaltung_formarray,length(szenenverwaltung_formarray)-1);
-
         edit5.text:=mainform.Effektsequenzereffekte[Data^.Effektnummer].Effektschritte[Data^.Position].Name;
         edit6.text:=mainform.Effektsequenzereffekte[Data^.Effektnummer].Effektschritte[Data^.Position].beschreibung;
         Data^.Caption:=edit5.Text;
         VST.Refresh;
       end;
+
+      szenenverwaltung_formarray[length(szenenverwaltung_formarray)-1].Free;
+      setlength(szenenverwaltung_formarray,length(szenenverwaltung_formarray)-1);
     end else if mainform.Effektsequenzereffekte[Data^.Effektnummer].Effektschritte[Data^.Position].Typ=0 then
     begin
       // Direktszene editieren
@@ -1397,7 +1379,12 @@ begin
 
       if szenenverwaltung_formarray[length(szenenverwaltung_formarray)-1].ShowModal=mrOK then
       begin
-        if szenenverwaltung_formarray[length(szenenverwaltung_formarray)-1].VST.SelectedCount=0 then exit;
+        if szenenverwaltung_formarray[length(szenenverwaltung_formarray)-1].VST.SelectedCount=0 then
+        begin
+          szenenverwaltung_formarray[length(szenenverwaltung_formarray)-1].Free;
+          setlength(szenenverwaltung_formarray,length(szenenverwaltung_formarray)-1);
+          exit;
+        end;
 
         // Effekt
         setlength(mainform.Effektsequenzereffekte[Data^.Effektnummer].Effektschritte[Data^.Position].IDs,0);
@@ -1458,7 +1445,7 @@ begin
   Data:=VST.GetNodeData(VST.FocusedNode);
   mainform.Effektsequenzereffekte[Data^.Effektnummer].Repeating:=CheckBox1.Checked;
 }
-    if VST.SelectedCount=1 then
+    if (VST.SelectedCount=1) and Assigned(VST.FocusedNode) then
     begin
       Data:=VST.GetNodeData(VST.FocusedNode);
       mainform.Effektsequenzereffekte[Data^.Effektnummer].Repeating:=CheckBox1.Checked;
@@ -1529,7 +1516,7 @@ begin
     if VST.Selected[VSTEffektNodes[i][j]] or VST.Selected[VSTEffektNodes[i][j].Parent] then
     begin
       Data:=VST.GetNodeData(VSTEffektNodes[i][j]);
-      mainform.Effektsequenzereffekte[Data^.Effektnummer].Effektschritte[Data^.Position].einblendzeit:=strtoint(einblendzeit_h.Text)*60*60*1000+strtoint(einblendzeit_min.Text)*60*1000+strtoint(einblendzeit_s.Text)*1000+strtoint(einblendzeit_ms.Text);
+      mainform.Effektsequenzereffekte[Data^.Effektnummer].Effektschritte[Data^.Position].einblendzeit:=StrToIntDef(einblendzeit_h.Text,0)*60*60*1000+StrToIntDef(einblendzeit_min.Text,0)*60*1000+StrToIntDef(einblendzeit_s.Text,0)*1000+StrToIntDef(einblendzeit_ms.Text,0);
     end;
   end;
   VST.Refresh;
@@ -1550,7 +1537,7 @@ begin
     if VST.Selected[VSTEffektNodes[i][j]] or VST.Selected[VSTEffektNodes[i][j].Parent] then
     begin
       Data:=VST.GetNodeData(VSTEffektNodes[i][j]);
-      mainform.Effektsequenzereffekte[Data^.Effektnummer].Effektschritte[Data^.Position].wartezeit:=strtoint(wartezeit_h.Text)*60*60*1000+strtoint(wartezeit_min.Text)*60*1000+strtoint(wartezeit_s.Text)*1000+strtoint(wartezeit_ms.Text);;
+      mainform.Effektsequenzereffekte[Data^.Effektnummer].Effektschritte[Data^.Position].wartezeit:=StrToIntDef(wartezeit_h.Text,0)*60*60*1000+StrToIntDef(wartezeit_min.Text,0)*60*1000+StrToIntDef(wartezeit_s.Text,0)*1000+StrToIntDef(wartezeit_ms.Text,0);;
     end;
   end;
   VST.Refresh;
@@ -1737,6 +1724,7 @@ begin
 
       Filestream.ReadBuffer(Count3,sizeof(Count3));
       setlength(mainform.Effektsequenzereffekte[i].effektschritte[k].Befehle,Count3);
+      setlength(mainform.Effektsequenzereffekte[i].effektschritte[k].Befehlswerte,Count3);
       for l:=0 to Count3-1 do
       begin
         Filestream.ReadBuffer(mainform.Effektsequenzereffekte[i].effektschritte[k].Befehle[l].ID,sizeof(mainform.Effektsequenzereffekte[i].effektschritte[k].Befehle[l].ID));
@@ -1864,6 +1852,7 @@ begin
 
       Filestream.ReadBuffer(Count3,sizeof(Count3));
       setlength(mainform.Effektsequenzereffekte[i].effektschritte[k].Befehle,Count3);
+      setlength(mainform.Effektsequenzereffekte[i].effektschritte[k].Befehlswerte,Count3);
       for l:=0 to Count3-1 do
       begin
         Filestream.ReadBuffer(mainform.Effektsequenzereffekte[i].effektschritte[k].Befehle[l].ID,sizeof(mainform.Effektsequenzereffekte[i].effektschritte[k].Befehle[l].ID));
@@ -2157,7 +2146,7 @@ var
 begin
   if not mainform.UserAccessGranted(1) then exit;
 
-  if VST.SelectedCount=1 then
+  if (VST.SelectedCount=1) and Assigned(VST.FocusedNode) then
   begin
     Data:=VST.GetNodeData(VST.FocusedNode);
     mainform.Effektsequenzereffekte[Data^.Effektnummer].startwithstepone:=CheckBox4.Checked;
@@ -2259,89 +2248,112 @@ end;
 
 procedure Teffektsequenzer.CopyEffectStep(SourceEffect, SourceStep, DestinationEffect, DestinationStep:integer; AddCopyTitle:boolean);
 var
-  i,j,k:integer;
+  i,k:integer;
+  Step:TEffektschritt;
 begin
-  // Aktuelle Position in neues Array kopieren
-  mainform.Effektsequenzereffekte[DestinationEffect].Effektschritte[DestinationStep].Typ:=mainform.Effektsequenzereffekte[SourceEffect].Effektschritte[SourceStep].Typ;
+  if not IsValidStep(SourceEffect, SourceStep) then exit;
+  if not IsValidStep(DestinationEffect, DestinationStep) then exit;
+
+  // Durch die Zuweisung werden alle einfachen Felder kopiert. Dynamische Arrays sind danach jedoch nur Referenzen
+  // auf die Quelldaten und müssen mit Copy() auf jeder Ebene in eigenständige Kopien umgewandelt werden.
+  Step:=mainform.Effektsequenzereffekte[SourceEffect].Effektschritte[SourceStep];
+
   if AddCopyTitle then
-    mainform.Effektsequenzereffekte[DestinationEffect].Effektschritte[DestinationStep].Name:=mainform.Effektsequenzereffekte[SourceEffect].Effektschritte[SourceStep].Name+' - '+_('Kopie')
-  else
-    mainform.Effektsequenzereffekte[DestinationEffect].Effektschritte[DestinationStep].Name:=mainform.Effektsequenzereffekte[SourceEffect].Effektschritte[SourceStep].Name;
-  mainform.Effektsequenzereffekte[DestinationEffect].Effektschritte[DestinationStep].Beschreibung:=mainform.Effektsequenzereffekte[SourceEffect].Effektschritte[SourceStep].Beschreibung;
-  mainform.Effektsequenzereffekte[DestinationEffect].Effektschritte[DestinationStep].einblendzeit:=mainform.Effektsequenzereffekte[SourceEffect].Effektschritte[SourceStep].einblendzeit;
-  mainform.Effektsequenzereffekte[DestinationEffect].Effektschritte[DestinationStep].wartezeit:=mainform.Effektsequenzereffekte[SourceEffect].Effektschritte[SourceStep].wartezeit;
-  mainform.Effektsequenzereffekte[DestinationEffect].Effektschritte[DestinationStep].AnzahlBeats:=mainform.Effektsequenzereffekte[SourceEffect].Effektschritte[SourceStep].AnzahlBeats;
-  mainform.Effektsequenzereffekte[DestinationEffect].Effektschritte[DestinationStep].ActivateTimecontrol:=mainform.Effektsequenzereffekte[SourceEffect].Effektschritte[SourceStep].ActivateTimecontrol;
-  mainform.Effektsequenzereffekte[DestinationEffect].Effektschritte[DestinationStep].DeactivateLastScene:=mainform.Effektsequenzereffekte[SourceEffect].Effektschritte[SourceStep].DeactivateLastScene;
+    Step.Name:=Step.Name+' - '+_('Kopie');
 
-  setlength(mainform.Effektsequenzereffekte[DestinationEffect].Effektschritte[DestinationStep].IDs,length(mainform.Effektsequenzereffekte[SourceEffect].Effektschritte[SourceStep].IDs));
-  for i:=0 to length(mainform.Effektsequenzereffekte[DestinationEffect].Effektschritte[DestinationStep].IDs)-1 do
+  Step.IDs:=Copy(Step.IDs);
+
+  Step.Devices:=Copy(Step.Devices);
+  for i:=0 to length(Step.Devices)-1 do
   begin
-    mainform.Effektsequenzereffekte[DestinationEffect].Effektschritte[DestinationStep].IDs[i]:=mainform.Effektsequenzereffekte[SourceEffect].Effektschritte[SourceStep].IDs[i];
+    Step.Devices[i].ChanActive:=Copy(Step.Devices[i].ChanActive);
+    Step.Devices[i].ChanValue:=Copy(Step.Devices[i].ChanValue);
+    Step.Devices[i].ChanActiveRandom:=Copy(Step.Devices[i].ChanActiveRandom);
+    Step.Devices[i].ChanValueRandom:=Copy(Step.Devices[i].ChanValueRandom);
+    Step.Devices[i].ChanDelay:=Copy(Step.Devices[i].ChanDelay);
+    Step.Devices[i].ChanFadetime:=Copy(Step.Devices[i].ChanFadetime);
   end;
 
-  setlength(mainform.Effektsequenzereffekte[DestinationEffect].Effektschritte[DestinationStep].Devices,length(mainform.Effektsequenzereffekte[SourceEffect].Effektschritte[SourceStep].Devices));
-  for i:=0 to length(mainform.Effektsequenzereffekte[DestinationEffect].Effektschritte[DestinationStep].Devices)-1 do
+  Step.Befehle:=Copy(Step.Befehle);
+  for i:=0 to length(Step.Befehle)-1 do
   begin
-    mainform.Effektsequenzereffekte[DestinationEffect].Effektschritte[DestinationStep].Devices[i].ID:=mainform.Effektsequenzereffekte[SourceEffect].Effektschritte[SourceStep].Devices[i].ID;
-    setlength(mainform.Effektsequenzereffekte[DestinationEffect].Effektschritte[DestinationStep].Devices[i].ChanActive,length(mainform.Effektsequenzereffekte[SourceEffect].Effektschritte[SourceStep].Devices[i].ChanActive));
-    setlength(mainform.Effektsequenzereffekte[DestinationEffect].Effektschritte[DestinationStep].Devices[i].ChanValue,length(mainform.Effektsequenzereffekte[SourceEffect].Effektschritte[SourceStep].Devices[i].ChanValue));
-    setlength(mainform.Effektsequenzereffekte[DestinationEffect].Effektschritte[DestinationStep].Devices[i].ChanActiveRandom,length(mainform.Effektsequenzereffekte[SourceEffect].Effektschritte[SourceStep].Devices[i].ChanActiveRandom));
-    setlength(mainform.Effektsequenzereffekte[DestinationEffect].Effektschritte[DestinationStep].Devices[i].ChanValueRandom,length(mainform.Effektsequenzereffekte[SourceEffect].Effektschritte[SourceStep].Devices[i].ChanValueRandom));
-    setlength(mainform.Effektsequenzereffekte[DestinationEffect].Effektschritte[DestinationStep].Devices[i].ChanDelay,length(mainform.Effektsequenzereffekte[SourceEffect].Effektschritte[SourceStep].Devices[i].ChanDelay));
-    setlength(mainform.Effektsequenzereffekte[DestinationEffect].Effektschritte[DestinationStep].Devices[i].ChanFadetime,length(mainform.Effektsequenzereffekte[SourceEffect].Effektschritte[SourceStep].Devices[i].ChanFadetime));
-
-    for j:=0 to length(mainform.Effektsequenzereffekte[DestinationEffect].Effektschritte[DestinationStep].Devices[i].ChanActive)-1 do
-    begin
-      mainform.Effektsequenzereffekte[DestinationEffect].Effektschritte[DestinationStep].Devices[i].ChanActive[j]:=mainform.Effektsequenzereffekte[SourceEffect].Effektschritte[SourceStep].Devices[i].ChanActive[j];
-      mainform.Effektsequenzereffekte[DestinationEffect].Effektschritte[DestinationStep].Devices[i].ChanValue[j]:=mainform.Effektsequenzereffekte[SourceEffect].Effektschritte[SourceStep].Devices[i].ChanValue[j];
-      mainform.Effektsequenzereffekte[DestinationEffect].Effektschritte[DestinationStep].Devices[i].ChanActiveRandom[j]:=mainform.Effektsequenzereffekte[SourceEffect].Effektschritte[SourceStep].Devices[i].ChanActiveRandom[j];
-      mainform.Effektsequenzereffekte[DestinationEffect].Effektschritte[DestinationStep].Devices[i].ChanValueRandom[j]:=mainform.Effektsequenzereffekte[SourceEffect].Effektschritte[SourceStep].Devices[i].ChanValueRandom[j];
-      mainform.Effektsequenzereffekte[DestinationEffect].Effektschritte[DestinationStep].Devices[i].ChanDelay[j]:=mainform.Effektsequenzereffekte[SourceEffect].Effektschritte[SourceStep].Devices[i].ChanDelay[j];
-      mainform.Effektsequenzereffekte[DestinationEffect].Effektschritte[DestinationStep].Devices[i].ChanFadetime[j]:=mainform.Effektsequenzereffekte[SourceEffect].Effektschritte[SourceStep].Devices[i].ChanFadetime[j];
-    end;
+    CreateGUID(Step.Befehle[i].ID);
+    Step.Befehle[i].ArgInteger:=Copy(Step.Befehle[i].ArgInteger);
+    Step.Befehle[i].ArgString:=Copy(Step.Befehle[i].ArgString);
+    Step.Befehle[i].ArgGUID:=Copy(Step.Befehle[i].ArgGUID);
   end;
 
-  setlength(mainform.Effektsequenzereffekte[DestinationEffect].Effektschritte[DestinationStep].Befehle,length(mainform.Effektsequenzereffekte[SourceEffect].Effektschritte[SourceStep].Befehle));
-  setlength(mainform.Effektsequenzereffekte[DestinationEffect].Effektschritte[DestinationStep].Befehlswerte,length(mainform.Effektsequenzereffekte[SourceEffect].Effektschritte[SourceStep].Befehlswerte));
-  for i:=0 to length(mainform.Effektsequenzereffekte[DestinationEffect].Effektschritte[DestinationStep].Befehle)-1 do
+  Step.Befehlswerte:=Copy(Step.Befehlswerte);
+  setlength(Step.Befehlswerte, length(Step.Befehle)); // zu jedem Befehl gehört genau ein Eintrag
+  for k:=0 to length(Step.Befehlswerte)-1 do
   begin
-    CreateGUID(mainform.Effektsequenzereffekte[DestinationEffect].Effektschritte[DestinationStep].Befehle[i].ID);
-    mainform.Effektsequenzereffekte[DestinationEffect].Effektschritte[DestinationStep].Befehle[i].Typ:=mainform.Effektsequenzereffekte[SourceEffect].Effektschritte[SourceStep].Befehle[i].Typ;
-    mainform.Effektsequenzereffekte[DestinationEffect].Effektschritte[DestinationStep].Befehle[i].Name:=mainform.Effektsequenzereffekte[SourceEffect].Effektschritte[SourceStep].Befehle[i].Name;
-    mainform.Effektsequenzereffekte[DestinationEffect].Effektschritte[DestinationStep].Befehle[i].Beschreibung:=mainform.Effektsequenzereffekte[SourceEffect].Effektschritte[SourceStep].Befehle[i].Beschreibung;
-    mainform.Effektsequenzereffekte[DestinationEffect].Effektschritte[DestinationStep].Befehle[i].OnValue:=mainform.Effektsequenzereffekte[SourceEffect].Effektschritte[SourceStep].Befehle[i].OnValue;
-    mainform.Effektsequenzereffekte[DestinationEffect].Effektschritte[DestinationStep].Befehle[i].OffValue:=mainform.Effektsequenzereffekte[SourceEffect].Effektschritte[SourceStep].Befehle[i].OffValue;
-    mainform.Effektsequenzereffekte[DestinationEffect].Effektschritte[DestinationStep].Befehle[i].SwitchValue:=mainform.Effektsequenzereffekte[SourceEffect].Effektschritte[SourceStep].Befehle[i].SwitchValue;
-    mainform.Effektsequenzereffekte[DestinationEffect].Effektschritte[DestinationStep].Befehle[i].InvertSwitchValue:=mainform.Effektsequenzereffekte[SourceEffect].Effektschritte[SourceStep].Befehle[i].InvertSwitchValue;
-    mainform.Effektsequenzereffekte[DestinationEffect].Effektschritte[DestinationStep].Befehle[i].ScaleValue:=mainform.Effektsequenzereffekte[SourceEffect].Effektschritte[SourceStep].Befehle[i].ScaleValue;
-
-    setlength(mainform.Effektsequenzereffekte[DestinationEffect].Effektschritte[DestinationStep].Befehle[i].ArgInteger, length(mainform.Effektsequenzereffekte[SourceEffect].Effektschritte[SourceStep].Befehle[i].ArgInteger));
-    setlength(mainform.Effektsequenzereffekte[DestinationEffect].Effektschritte[DestinationStep].Befehle[i].ArgString, length(mainform.Effektsequenzereffekte[SourceEffect].Effektschritte[SourceStep].Befehle[i].ArgString));
-    setlength(mainform.Effektsequenzereffekte[DestinationEffect].Effektschritte[DestinationStep].Befehle[i].ArgGUID, length(mainform.Effektsequenzereffekte[SourceEffect].Effektschritte[SourceStep].Befehle[i].ArgGUID));
-    for j:=0 to length(mainform.Effektsequenzereffekte[DestinationEffect].Effektschritte[DestinationStep].Befehle[i].ArgInteger)-1 do
-      mainform.Effektsequenzereffekte[DestinationEffect].Effektschritte[DestinationStep].Befehle[i].ArgInteger[j]:=mainform.Effektsequenzereffekte[SourceEffect].Effektschritte[SourceStep].Befehle[i].ArgInteger[j];
-    for j:=0 to length(mainform.Effektsequenzereffekte[DestinationEffect].Effektschritte[DestinationStep].Befehle[i].ArgString)-1 do
-      mainform.Effektsequenzereffekte[DestinationEffect].Effektschritte[DestinationStep].Befehle[i].ArgString[j]:=mainform.Effektsequenzereffekte[SourceEffect].Effektschritte[SourceStep].Befehle[i].ArgString[j];
-    for j:=0 to length(mainform.Effektsequenzereffekte[DestinationEffect].Effektschritte[DestinationStep].Befehle[i].ArgGUID)-1 do
-      mainform.Effektsequenzereffekte[DestinationEffect].Effektschritte[DestinationStep].Befehle[i].ArgGUID[j]:=mainform.Effektsequenzereffekte[SourceEffect].Effektschritte[SourceStep].Befehle[i].ArgGUID[j];
-
-    setlength(mainform.Effektsequenzereffekte[DestinationEffect].Effektschritte[DestinationStep].Befehlswerte[i].ChanActive, length(mainform.Effektsequenzereffekte[SourceEffect].Effektschritte[SourceStep].Befehlswerte[i].ChanActive));
-    setlength(mainform.Effektsequenzereffekte[DestinationEffect].Effektschritte[DestinationStep].Befehlswerte[i].ChanValue, length(mainform.Effektsequenzereffekte[SourceEffect].Effektschritte[SourceStep].Befehlswerte[i].ChanValue));
-    setlength(mainform.Effektsequenzereffekte[DestinationEffect].Effektschritte[DestinationStep].Befehlswerte[i].ChanActiveRandom, length(mainform.Effektsequenzereffekte[SourceEffect].Effektschritte[SourceStep].Befehlswerte[i].ChanActiveRandom));
-    setlength(mainform.Effektsequenzereffekte[DestinationEffect].Effektschritte[DestinationStep].Befehlswerte[i].ChanValueRandom, length(mainform.Effektsequenzereffekte[SourceEffect].Effektschritte[SourceStep].Befehlswerte[i].ChanValueRandom));
-    setlength(mainform.Effektsequenzereffekte[DestinationEffect].Effektschritte[DestinationStep].Befehlswerte[i].ChanDelay, length(mainform.Effektsequenzereffekte[SourceEffect].Effektschritte[SourceStep].Befehlswerte[i].ChanDelay));
-    setlength(mainform.Effektsequenzereffekte[DestinationEffect].Effektschritte[DestinationStep].Befehlswerte[i].ChanFadetime, length(mainform.Effektsequenzereffekte[SourceEffect].Effektschritte[SourceStep].Befehlswerte[i].ChanFadetime));
-    for k:=0 to length(mainform.Effektsequenzereffekte[SourceEffect].Effektschritte[SourceStep].Befehlswerte[i].ChanActive)-1 do
-    begin
-      mainform.Effektsequenzereffekte[DestinationEffect].Effektschritte[DestinationStep].Befehlswerte[i].ChanActive[k]:=mainform.Effektsequenzereffekte[SourceEffect].Effektschritte[SourceStep].Befehlswerte[i].ChanActive[k];
-      mainform.Effektsequenzereffekte[DestinationEffect].Effektschritte[DestinationStep].Befehlswerte[i].ChanValue[k]:=mainform.Effektsequenzereffekte[SourceEffect].Effektschritte[SourceStep].Befehlswerte[i].ChanValue[k];
-      mainform.Effektsequenzereffekte[DestinationEffect].Effektschritte[DestinationStep].Befehlswerte[i].ChanActiveRAndom[k]:=mainform.Effektsequenzereffekte[SourceEffect].Effektschritte[SourceStep].Befehlswerte[i].ChanActiveRandom[k];
-      mainform.Effektsequenzereffekte[DestinationEffect].Effektschritte[DestinationStep].Befehlswerte[i].ChanValueRandom[k]:=mainform.Effektsequenzereffekte[SourceEffect].Effektschritte[SourceStep].Befehlswerte[i].ChanValueRandom[k];
-      mainform.Effektsequenzereffekte[DestinationEffect].Effektschritte[DestinationStep].Befehlswerte[i].ChanDelay[k]:=mainform.Effektsequenzereffekte[SourceEffect].Effektschritte[SourceStep].Befehlswerte[i].ChanDelay[k];
-      mainform.Effektsequenzereffekte[DestinationEffect].Effektschritte[DestinationStep].Befehlswerte[i].ChanFadetime[k]:=mainform.Effektsequenzereffekte[SourceEffect].Effektschritte[SourceStep].Befehlswerte[i].ChanFadetime[k];
-    end;
+    Step.Befehlswerte[k].ChanActive:=Copy(Step.Befehlswerte[k].ChanActive);
+    Step.Befehlswerte[k].ChanValue:=Copy(Step.Befehlswerte[k].ChanValue);
+    Step.Befehlswerte[k].ChanActiveRandom:=Copy(Step.Befehlswerte[k].ChanActiveRandom);
+    Step.Befehlswerte[k].ChanValueRandom:=Copy(Step.Befehlswerte[k].ChanValueRandom);
+    Step.Befehlswerte[k].ChanDelay:=Copy(Step.Befehlswerte[k].ChanDelay);
+    Step.Befehlswerte[k].ChanFadetime:=Copy(Step.Befehlswerte[k].ChanFadetime);
   end;
+
+  mainform.Effektsequenzereffekte[DestinationEffect].Effektschritte[DestinationStep]:=Step;
+end;
+
+// Vertauscht zwei Effektschritte innerhalb eines Effektes
+procedure Teffektsequenzer.SwapEffectSteps(Effect, Step1, Step2:integer);
+var
+  Temp:TEffektschritt;
+begin
+  if (not IsValidStep(Effect, Step1)) or (not IsValidStep(Effect, Step2)) or (Step1=Step2) then exit;
+
+  Temp:=mainform.Effektsequenzereffekte[Effect].Effektschritte[Step1];
+  mainform.Effektsequenzereffekte[Effect].Effektschritte[Step1]:=mainform.Effektsequenzereffekte[Effect].Effektschritte[Step2];
+  mainform.Effektsequenzereffekte[Effect].Effektschritte[Step2]:=Temp;
+end;
+
+// Vertauscht zwei Effekte inklusive ihres Laufzeitzustandes
+procedure Teffektsequenzer.SwapEffects(Effect1, Effect2:integer);
+var
+  TempEffekt:TEffektsequenzereffekt;
+  TempRunning:TRunningEffekt;
+begin
+  if (not IsValidEffect(Effect1)) or (not IsValidEffect(Effect2)) or (Effect1=Effect2) then exit;
+
+  TempEffekt:=mainform.Effektsequenzereffekte[Effect1];
+  mainform.Effektsequenzereffekte[Effect1]:=mainform.Effektsequenzereffekte[Effect2];
+  mainform.Effektsequenzereffekte[Effect2]:=TempEffekt;
+
+  TempRunning:=mainform.AktuellerEffekt[Effect1];
+  mainform.AktuellerEffekt[Effect1]:=mainform.AktuellerEffekt[Effect2];
+  mainform.AktuellerEffekt[Effect2]:=TempRunning;
+end;
+
+// Löscht einen Effekt. Effektsequenzereffekte und AktuellerEffekt müssen immer die gleiche Länge besitzen!
+procedure Teffektsequenzer.DeleteEffect(Index:integer);
+var
+  i:integer;
+begin
+  if (Index<0) or (Index>=length(mainform.Effektsequenzereffekte)) then exit;
+
+  setlength(mainform.AktuellerEffekt, length(mainform.Effektsequenzereffekte));
+  for i:=Index to length(mainform.Effektsequenzereffekte)-2 do
+  begin
+    mainform.Effektsequenzereffekte[i]:=mainform.Effektsequenzereffekte[i+1];
+    mainform.AktuellerEffekt[i]:=mainform.AktuellerEffekt[i+1];
+  end;
+  setlength(mainform.Effektsequenzereffekte, length(mainform.Effektsequenzereffekte)-1);
+  setlength(mainform.AktuellerEffekt, length(mainform.Effektsequenzereffekte));
+end;
+
+function Teffektsequenzer.IsValidEffect(Effect:integer):boolean;
+begin
+  Result:=(Effect>=0) and (Effect<length(mainform.Effektsequenzereffekte)) and (Effect<length(mainform.AktuellerEffekt));
+end;
+
+function Teffektsequenzer.IsValidStep(Effect, Step:integer):boolean;
+begin
+  Result:=IsValidEffect(Effect);
+  if Result then
+    Result:=(Step>=0) and (Step<length(mainform.Effektsequenzereffekte[Effect].Effektschritte));
 end;
 
 procedure Teffektsequenzer.copybtnClick(Sender: TObject);
@@ -2412,7 +2424,7 @@ begin
   if VST.Selected[VSTEffektNodes[i][j]] or VST.Selected[VSTEffektNodes[i][j].Parent] then
   begin
     Data:=VST.GetNodeData(VSTEffektNodes[i][j]);
-    mainform.Effektsequenzereffekte[Data^.Effektnummer].Effektschritte[Data^.Position].Einblendzeit:=strtoint(einblendzeit_h.Text)*60*60*1000+strtoint(einblendzeit_min.Text)*60*1000+strtoint(einblendzeit_s.Text)*1000+strtoint(einblendzeit_ms.Text);
+    mainform.Effektsequenzereffekte[Data^.Effektnummer].Effektschritte[Data^.Position].Einblendzeit:=StrToIntDef(einblendzeit_h.Text,0)*60*60*1000+StrToIntDef(einblendzeit_min.Text,0)*60*1000+StrToIntDef(einblendzeit_s.Text,0)*1000+StrToIntDef(einblendzeit_ms.Text,0);
   end;
   VST.Refresh;
 end;
@@ -2430,7 +2442,7 @@ begin
   if VST.Selected[VSTEffektNodes[i][j]] or VST.Selected[VSTEffektNodes[i][j].Parent] then
   begin
     Data:=VST.GetNodeData(VSTEffektNodes[i][j]);
-    mainform.Effektsequenzereffekte[Data^.Effektnummer].Effektschritte[Data^.Position].Wartezeit:=strtoint(wartezeit_h.Text)*60*60*1000+strtoint(wartezeit_min.Text)*60*1000+strtoint(wartezeit_s.Text)*1000+strtoint(wartezeit_ms.Text);
+    mainform.Effektsequenzereffekte[Data^.Effektnummer].Effektschritte[Data^.Position].Wartezeit:=StrToIntDef(wartezeit_h.Text,0)*60*60*1000+StrToIntDef(wartezeit_min.Text,0)*60*1000+StrToIntDef(wartezeit_s.Text,0)*1000+StrToIntDef(wartezeit_ms.Text,0);
     if mainform.Effektsequenzereffekte[Data^.Effektnummer].Effektschritte[Data^.Position].einblendzeit+mainform.Effektsequenzereffekte[Data^.Effektnummer].Effektschritte[Data^.Position].wartezeit<10 then
       mainform.Effektsequenzereffekte[Data^.Effektnummer].Effektschritte[Data^.Position].Wartezeit:=10;
   end;
@@ -2450,13 +2462,19 @@ begin
   if VST.Selected[VSTEffektNodes[i][j]] or VST.Selected[VSTEffektNodes[i][j].Parent] then
   begin
     Data:=VST.GetNodeData(VSTEffektNodes[i][j]);
-    mainform.Effektsequenzereffekte[Data^.Effektnummer].Effektschritte[Data^.Position].AnzahlBeats:=strtoint(Edit3.text);
+    mainform.Effektsequenzereffekte[Data^.Effektnummer].Effektschritte[Data^.Position].AnzahlBeats:=StrToIntDef(Edit3.text,1);
     if mainform.Effektsequenzereffekte[Data^.Effektnummer].Effektschritte[Data^.Position].AnzahlBeats<1 then Edit3.Text:='1';
-    mainform.Effektsequenzereffekte[Data^.Effektnummer].Effektschritte[Data^.Position].AnzahlBeats:=strtoint(Edit3.text);
+    mainform.Effektsequenzereffekte[Data^.Effektnummer].Effektschritte[Data^.Position].AnzahlBeats:=StrToIntDef(Edit3.text,1);
   end;
 end;
 
 procedure Teffektsequenzer.moveeffectupbtnClick(Sender: TObject);
+begin
+  MoveSelectedEffect(-1);
+end;
+
+// Verschiebt den fokussierten Effekt um eine Position (Direction: -1=nach oben, +1=nach unten)
+procedure Teffektsequenzer.MoveSelectedEffect(Direction: integer);
 var
   Data: PTreeData;
   i,aktuellereffekt:integer;
@@ -2468,25 +2486,12 @@ begin
   oldid:=Data^.ID;
 
   aktuellereffekt:=Data^.Effektnummer;
+  if (not IsValidEffect(aktuellereffekt)) or (not IsValidEffect(aktuellereffekt+Direction)) then exit;
+
   mainform.AktuellerEffekt[aktuellereffekt].Aktiv:=false;
+  SwapEffects(aktuellereffekt, aktuellereffekt+Direction);
 
-  if aktuellereffekt=0 then exit;
-
-  // Effektarray um eins erweitern
-  setlength(mainform.Effektsequenzereffekte,length(mainform.Effektsequenzereffekte)+1);
-  setlength(mainform.AktuellerEffekt,length(mainform.AktuellerEffekt)+1);
-
-  // Aktuellen Effekt auf letzte Position kopieren
-  CopyEffect(aktuellereffekt,length(mainform.AktuellerEffekt)-1, true);
-  // Oberen Effekt auf aktuelle Position kopieren
-  CopyEffect(aktuellereffekt-1,aktuellereffekt, true);
-  // Letzten Effekt auf oberen Effekt kopieren
-  CopyEffect(length(mainform.AktuellerEffekt)-1,aktuellereffekt-1, true);
-
-  // Effektarray um ein kürzen
-  setlength(mainform.Effektsequenzereffekte,length(mainform.Effektsequenzereffekte)-1);
-  setlength(mainform.AktuellerEffekt,length(mainform.AktuellerEffekt)-1);
-
+  VST.ClearSelection;
   RefreshTreeView;
 
   for i:=0 to length(VSTRootNodes)-1 do
@@ -2506,52 +2511,8 @@ begin
 end;
 
 procedure Teffektsequenzer.moveeffectdownbtnClick(Sender: TObject);
-var
-  Data: PTreeData;
-  i,aktuellereffekt:integer;
-  oldid:TGUID;
 begin
-  if VST.SelectedCount=0 then exit;
-  if not Assigned(VST.FocusedNode) then exit;
-  Data:=VST.GetNodeData(VST.FocusedNode);
-  oldid:=Data^.ID;
-
-  aktuellereffekt:=Data^.Effektnummer;
-  mainform.AktuellerEffekt[aktuellereffekt].Aktiv:=false;
-
-  if aktuellereffekt=length(mainform.Effektsequenzereffekte)-1 then exit;
-
-  // Effektarray um eins erweitern
-  setlength(mainform.Effektsequenzereffekte,length(mainform.Effektsequenzereffekte)+1);
-  setlength(mainform.AktuellerEffekt,length(mainform.AktuellerEffekt)+1);
-
-  // Aktuellen Effekt auf letzte Position kopieren
-  CopyEffect(aktuellereffekt,length(mainform.AktuellerEffekt)-1, true);
-  // Unteren Effekt auf aktuelle Position kopieren
-  CopyEffect(aktuellereffekt+1,aktuellereffekt, true);
-  // Letzten Effekt auf unteren Effekt kopieren
-  CopyEffect(length(mainform.AktuellerEffekt)-1,aktuellereffekt+1, true);
-
-  // Effektarray um ein kürzen
-  setlength(mainform.Effektsequenzereffekte,length(mainform.Effektsequenzereffekte)-1);
-  setlength(mainform.AktuellerEffekt,length(mainform.AktuellerEffekt)-1);
-    
-  RefreshTreeView;
-
-  for i:=0 to length(VSTRootNodes)-1 do
-  begin
-    Data:=VST.GetNodeData(VSTRootNodes[i]);
-    if IsEqualGUID(Data^.ID, oldid) then
-    begin
-      VST.FocusedNode:=VSTRootNodes[i];
-      VST.Selected[VSTRootNodes[i]]:=true;
-      break;
-    end;
-  end;
-
-  Checkbuttons;
-
-  mainform.EffectsChanged;
+  MoveSelectedEffect(1);
 end;
 
 procedure Teffektsequenzer.CopyEffect(Source, Destination:integer; KeepID: boolean);
@@ -2583,6 +2544,7 @@ begin
   mainform.Effektsequenzereffekte[Destination].Stopscene:=mainform.Effektsequenzereffekte[Source].Stopscene;
 
   mainform.AktuellerEffekt[Destination].Aktiv:=mainform.AktuellerEffekt[Source].Aktiv;
+  mainform.AktuellerEffekt[Destination].PleaseStopOnNextStep:=mainform.AktuellerEffekt[Source].PleaseStopOnNextStep;
   mainform.AktuellerEffekt[Destination].rueckwaerts:=mainform.AktuellerEffekt[Source].rueckwaerts;
   mainform.AktuellerEffekt[Destination].AktuellerSchritt:=mainform.AktuellerEffekt[Source].AktuellerSchritt;
   mainform.AktuellerEffekt[Destination].Zeit:=mainform.AktuellerEffekt[Source].Zeit;
@@ -2651,7 +2613,8 @@ begin
   begin
     ExpandedNodes[i]:=VST.Expanded[VSTRootNodes[i]];
 
-    for j:=0 to length(VSTEffektNodes)-1 do
+    setlength(SelectedNodes[i],length(VSTEffektNodes[i]));
+    for j:=0 to length(VSTEffektNodes[i])-1 do
     begin
       SelectedNodes[i][j]:=VST.Selected[VSTEffektNodes[i][j]];
     end;
@@ -2662,20 +2625,18 @@ procedure Teffektsequenzer.RecallSelection;
 var
   i,j:integer;
 begin
-  try
-    if (length(VSTRootNodes)=length(ExpandedNodes)) and (length(VSTEffektNodes)=length(SelectedNodes)) then
+  if (length(VSTRootNodes)=length(ExpandedNodes)) and (length(VSTEffektNodes)=length(SelectedNodes)) then
+  begin
+    for i:=0 to length(VSTRootNodes)-1 do
     begin
-      for i:=0 to length(VSTRootNodes)-1 do
-      begin
-        VST.Expanded[VSTRootNodes[i]]:=ExpandedNodes[i];
+      VST.Expanded[VSTRootNodes[i]]:=ExpandedNodes[i];
 
-        for j:=0 to length(VSTEffektNodes)-1 do
-        begin
+      for j:=0 to length(VSTEffektNodes[i])-1 do
+      begin
+        if j<length(SelectedNodes[i]) then
           VST.Selected[VSTEffektNodes[i][j]]:=SelectedNodes[i][j];
-        end;
       end;
     end;
-  except
   end;
 end;
 
@@ -2725,16 +2686,7 @@ begin
     while CompareStr(mainform.Effektsequenzereffekte[Hi].Name, CompareName) > 0 do Dec(Hi) ;
     if Lo <= Hi then
     begin
-      // in folgenden drei Zeilen Arrayinhalte kopieren
-      setlength(mainform.Effektsequenzereffekte,length(mainform.Effektsequenzereffekte)+1);
-      setlength(mainform.AktuellerEffekt,length(mainform.AktuellerEffekt)+1);
-      CopyEffect(Lo,length(mainform.Effektsequenzereffekte)-1, true);
-//      T := A[Lo];
-      CopyEffect(Hi,Lo,true);
-//      A[Hi] := T;
-      CopyEffect(length(mainform.Effektsequenzereffekte)-1,Hi,true);
-      setlength(mainform.Effektsequenzereffekte,length(mainform.Effektsequenzereffekte)-1);
-      setlength(mainform.AktuellerEffekt,length(mainform.AktuellerEffekt)-1);
+      SwapEffects(Lo, Hi);
       Inc(Lo) ;
       Dec(Hi) ;
     end;
@@ -2970,7 +2922,8 @@ begin
       DataNew^.Caption:=mainform.Effektsequenzereffekte[effectnodeindex].Effektschritte[length(mainform.Effektsequenzereffekte[effectnodeindex].Effektschritte)-1].Name;
       DataNew^.Beschreibung:=mainform.Effektsequenzereffekte[effectnodeindex].Effektschritte[length(mainform.Effektsequenzereffekte[effectnodeindex].Effektschritte)-1].Beschreibung;
       DataNew^.Effektnummer:=Data^.Effektnummer;
-      DataNew^.Position:=length(VSTEffektNodes[Data^.EffektnummerInTree])-1;
+      DataNew^.EffektnummerInTree:=Data^.EffektnummerInTree;
+      DataNew^.Position:=length(mainform.Effektsequenzereffekte[Data^.Effektnummer].Effektschritte)-1;
       DataNew^.ID:=Data^.ID;
     end;
 
@@ -2996,48 +2949,30 @@ procedure Teffektsequenzer.VSTPaintText(Sender: TBaseVirtualTree;
   TextType: TVSTTextType);
 var
   Data: PTreeData;
-  i:integer;
 begin
-  with TargetCanvas do
-  case Column of
-    0:
-    begin
-      Data:=VST.GetNodeData(Node);
+  if Column<>0 then exit;
 
-      if Data^.NodeType=0 then
+  Data:=VST.GetNodeData(Node);
+  if (not Assigned(Data)) or (not IsValidEffect(Data^.Effektnummer)) then exit;
+
+  with TargetCanvas do
+  begin
+    Font.Style:=[];
+    Font.Color:=clBlack;
+
+    if Data^.NodeType=0 then
+    begin
+      // Effekt
+      if mainform.AktuellerEffekt[Data^.Effektnummer].Aktiv then
       begin
-        // Effekt
-        for i:=0 to length(mainform.effektsequenzereffekte)-1 do
-        if IsEqualGUID(Data^.ID, mainform.effektsequenzereffekte[i].ID) then
-        begin
-          if mainform.AktuellerEffekt[i].Aktiv then
-          begin
-            Font.Style:=[fsBold];
-            Font.Color:=clGreen;
-          end else
-          begin
-            Font.Style:=[];
-            Font.Color:=clBlack;
-          end;
-          break;
-        end;
-      end else
-      begin
-        // Effektitem
-        for i:=0 to length(mainform.effektsequenzereffekte)-1 do
-        if IsEqualGUID(Data^.ID, mainform.effektsequenzereffekte[i].ID) then
-        begin
-          if (mainform.AktuellerEffekt[i].AktuellerSchritt=Data^.Position) then
-          begin
-            Font.Style:=[fsBold];
-            Font.Color:=clBlack;
-          end else
-          begin
-            Font.Style:=[];
-            Font.Color:=clBlack;
-          end;
-        end;
+        Font.Style:=[fsBold];
+        Font.Color:=clGreen;
       end;
+    end else
+    begin
+      // Effektitem
+      if (mainform.AktuellerEffekt[Data^.Effektnummer].AktuellerSchritt=Data^.Position) then
+        Font.Style:=[fsBold];
     end;
   end;
 end;
@@ -3047,44 +2982,19 @@ procedure Teffektsequenzer.VSTGetText(Sender: TBaseVirtualTree;
   var CellText: WideString);
 var
   Data: PTreeData;
-  i:integer;
 begin
+  CellText:='';
+  Data:=VST.GetNodeData(Node);
+  if not Assigned(Data) then exit;
+
   case Column of
-    0:
-    begin
-      Data:=VST.GetNodeData(Node);
-      CellText:=Data^.Caption;
-    end;
-    1:
-    begin
-      // Blendzeit anzeigen
-      CellText:='';
-      Data:=VST.GetNodeData(Node);
-      if Data^.NodeType=1 then
-      begin
-        for i:=0 to length(mainform.effektsequenzereffekte)-1 do
-        if IsEqualGUID(mainform.effektsequenzereffekte[i].ID, Data^.ID) then
-        begin
-          CellText:=mainform.MillisecondsToTimeShort(mainform.effektsequenzereffekte[i].Effektschritte[Data^.Position].einblendzeit);
-          break;
-        end;
-      end;
-    end;
-    2:
-    begin
-      // Wartezeit anzeigen
-      CellText:='';
-      Data:=VST.GetNodeData(Node);
-      if Data^.NodeType=1 then
-      begin
-        for i:=0 to length(mainform.effektsequenzereffekte)-1 do
-        if IsEqualGUID(mainform.effektsequenzereffekte[i].ID, Data^.ID) then
-        begin
-          CellText:=mainform.MillisecondsToTimeShort(mainform.effektsequenzereffekte[i].Effektschritte[Data^.Position].wartezeit);
-          break;
-        end;
-      end;
-    end;
+    0: CellText:=Data^.Caption;
+    1: // Blendzeit anzeigen
+      if (Data^.NodeType=1) and IsValidStep(Data^.Effektnummer, Data^.Position) then
+        CellText:=mainform.MillisecondsToTimeShort(mainform.Effektsequenzereffekte[Data^.Effektnummer].Effektschritte[Data^.Position].einblendzeit);
+    2: // Wartezeit anzeigen
+      if (Data^.NodeType=1) and IsValidStep(Data^.Effektnummer, Data^.Position) then
+        CellText:=mainform.MillisecondsToTimeShort(mainform.Effektsequenzereffekte[Data^.Effektnummer].Effektschritte[Data^.Position].wartezeit);
   end;
 end;
 
@@ -3318,22 +3228,32 @@ end;
 
 procedure Teffektsequenzer.ablschen1Click(Sender: TObject);
 var
-  i:integer;
+  i,deletedtab:integer;
 begin
   if not mainform.UserAccessGranted(1) then exit;
 
-  if TabControl1.Tabindex=0 then exit;
-  
-  for i:=TabControl1.Tabindex to length(mainform.EffektsequenzerTabs)-2 do
+  // TabIndex merken, da er sich durch das Löschen ändert
+  deletedtab:=TabControl1.Tabindex;
+  if (deletedtab<=0) or (deletedtab>=length(mainform.EffektsequenzerTabs)) then exit;
+
+  for i:=deletedtab to length(mainform.EffektsequenzerTabs)-2 do
     mainform.EffektsequenzerTabs[i]:=mainform.EffektsequenzerTabs[i+1];
-
-  TabControl1.Tabs.Delete(TabControl1.Tabindex);
-  effekttotab.Items.Delete(TabControl1.Tabindex);
-
   setlength(mainform.EffektsequenzerTabs, length(mainform.EffektsequenzerTabs)-1);
 
-  pngbitbtn5.Enabled:=(length(mainform.EffektsequenzerTabs)>1) and (TabControl1.Tabindex>0);
-  pngbitbtn6.Enabled:=(length(mainform.EffektsequenzerTabs)>1) and (TabControl1.Tabindex>0);
+  // Zuordnung der Effekte anpassen: Effekte des gelöschten Tabs nach "Alle", nachfolgende Tabs rücken auf
+  for i:=0 to length(mainform.Effektsequenzereffekte)-1 do
+  begin
+    if mainform.Effektsequenzereffekte[i].TabPosition=deletedtab then
+      mainform.Effektsequenzereffekte[i].TabPosition:=0
+    else if mainform.Effektsequenzereffekte[i].TabPosition>deletedtab then
+      mainform.Effektsequenzereffekte[i].TabPosition:=mainform.Effektsequenzereffekte[i].TabPosition-1;
+  end;
+
+  TabControl1.Tabs.Delete(deletedtab);
+  if deletedtab<effekttotab.Items.Count then
+    effekttotab.Items.Delete(deletedtab);
+  TabControl1.TabIndex:=0;
+  TabControl1Change(TabControl1);
 end;
 
 procedure Teffektsequenzer.TabControl1Change(Sender: TObject);
@@ -3368,7 +3288,7 @@ var
 begin
   if not mainform.UserAccessGranted(1) then exit;
 
-  if VST.SelectedCount=1 then
+  if (VST.SelectedCount=1) and Assigned(VST.FocusedNode) then
   begin
     Data:=VST.GetNodeData(VST.FocusedNode);
     mainform.Effektsequenzereffekte[Data^.Effektnummer].blackoutonstop:=CheckBox5.Checked;
@@ -3416,7 +3336,8 @@ begin
       mainform.Effektsequenzereffekte[effectnodeindex].Effektschritte[length(mainform.effektsequenzereffekte[effectnodeindex].Effektschritte)-1].ActivateTimecontrol:=true;
       mainform.Effektsequenzereffekte[effectnodeindex].Effektschritte[length(mainform.effektsequenzereffekte[effectnodeindex].Effektschritte)-1].einblendzeit:=strtoint(matrixeditorform.hedit.text)*3600000+strtoint(matrixeditorform.minedit.text)*60000+strtoint(matrixeditorform.sedit.text)*1000+strtoint(matrixeditorform.msedit.text);
 
-      setlength(mainform.Effektsequenzereffekte[effectnodeindex].Effektschritte[length(mainform.effektsequenzereffekte[effectnodeindex].Effektschritte)-1].Devices, length(matrixeditorform.matrixarray[i])*length(matrixeditorform.matrixarray[i][0]));
+      if length(matrixeditorform.matrixarray[i])>0 then
+        setlength(mainform.Effektsequenzereffekte[effectnodeindex].Effektschritte[length(mainform.effektsequenzereffekte[effectnodeindex].Effektschritte)-1].Devices, length(matrixeditorform.matrixarray[i])*length(matrixeditorform.matrixarray[i][0]));
       devicecounter:=-1;
 
       for j:=0 to length(matrixeditorform.matrixarray[i])-1 do
@@ -3557,7 +3478,8 @@ begin
       DataNew^.Caption:=mainform.Effektsequenzereffekte[effectnodeindex].Effektschritte[length(mainform.Effektsequenzereffekte[effectnodeindex].Effektschritte)-1].Name;
       DataNew^.Beschreibung:=mainform.Effektsequenzereffekte[effectnodeindex].Effektschritte[length(mainform.Effektsequenzereffekte[effectnodeindex].Effektschritte)-1].Beschreibung;
       DataNew^.Effektnummer:=Data^.Effektnummer;
-      DataNew^.Position:=length(VSTEffektNodes[Data^.EffektnummerInTree])-1;
+      DataNew^.EffektnummerInTree:=Data^.EffektnummerInTree;
+      DataNew^.Position:=length(mainform.Effektsequenzereffekte[Data^.Effektnummer].Effektschritte)-1;
       DataNew^.ID:=Data^.ID;
     end;
 
@@ -3576,7 +3498,7 @@ begin
 
   if Sender=effekttotab then
   begin
-    if VST.SelectedCount=1 then
+    if (VST.SelectedCount=1) and Assigned(VST.FocusedNode) then
     begin
       Data:=VST.GetNodeData(VST.FocusedNode);
       mainform.Effektsequenzereffekte[Data^.Effektnummer].TabPosition:=effekttotab.ItemIndex;
@@ -3608,7 +3530,7 @@ begin
 
   if Sender=Combobox1 then
   begin
-    if VST.SelectedCount=1 then
+    if (VST.SelectedCount=1) and Assigned(VST.FocusedNode) then
     begin
       Data:=VST.GetNodeData(VST.FocusedNode);
       mainform.Effektsequenzereffekte[Data^.Effektnummer].modus:=Combobox1.ItemIndex;
@@ -3654,16 +3576,21 @@ begin
 
     if szenenverwaltung_formarray[length(szenenverwaltung_formarray)-1].ShowModal=mrOK then
     begin
-      if szenenverwaltung_formarray[length(szenenverwaltung_formarray)-1].VST.SelectedCount=0 then exit;
-      SzenenData:=szenenverwaltung_formarray[length(szenenverwaltung_formarray)-1].VST.GetNodeData(szenenverwaltung_formarray[length(szenenverwaltung_formarray)-1].VST.FocusedNode);
+      if szenenverwaltung_formarray[length(szenenverwaltung_formarray)-1].VST.SelectedCount=0 then
+      begin
+        szenenverwaltung_formarray[length(szenenverwaltung_formarray)-1].Free;
+        setlength(szenenverwaltung_formarray,length(szenenverwaltung_formarray)-1);
+        exit;
+      end;
+      SzenenData:=szenenverwaltung_formarray[length(szenenverwaltung_formarray)-1].VST.GetNodeData(szenenverwaltung_formarray[length(szenenverwaltung_formarray)-1].VST.GetFirstSelected(false));
 
       mainform.Effektsequenzereffekte[Data^.Effektnummer].Stopscene:=SzenenData^.ID;
       label17.Caption:=mainform.GetSceneInfo2(mainform.Effektsequenzereffekte[Data^.Effektnummer].Stopscene, 'type')+': '+mainform.GetSceneInfo2(mainform.Effektsequenzereffekte[Data^.Effektnummer].Stopscene, 'name')+' ('+mainform.GetSceneInfo2(mainform.Effektsequenzereffekte[Data^.Effektnummer].Stopscene, 'desc')+')';
-
-      szenenverwaltung_formarray[length(szenenverwaltung_formarray)-1].Free;
-      setlength(szenenverwaltung_formarray,length(szenenverwaltung_formarray)-1);
       VST.Refresh;
     end;
+
+    szenenverwaltung_formarray[length(szenenverwaltung_formarray)-1].Free;
+    setlength(szenenverwaltung_formarray,length(szenenverwaltung_formarray)-1);
   end;
 end;
 
@@ -3708,16 +3635,21 @@ begin
 
     if szenenverwaltung_formarray[length(szenenverwaltung_formarray)-1].ShowModal=mrOK then
     begin
-      if szenenverwaltung_formarray[length(szenenverwaltung_formarray)-1].VST.SelectedCount=0 then exit;
-      SzenenData:=szenenverwaltung_formarray[length(szenenverwaltung_formarray)-1].VST.GetNodeData(szenenverwaltung_formarray[length(szenenverwaltung_formarray)-1].VST.FocusedNode);
+      if szenenverwaltung_formarray[length(szenenverwaltung_formarray)-1].VST.SelectedCount=0 then
+      begin
+        szenenverwaltung_formarray[length(szenenverwaltung_formarray)-1].Free;
+        setlength(szenenverwaltung_formarray,length(szenenverwaltung_formarray)-1);
+        exit;
+      end;
+      SzenenData:=szenenverwaltung_formarray[length(szenenverwaltung_formarray)-1].VST.GetNodeData(szenenverwaltung_formarray[length(szenenverwaltung_formarray)-1].VST.GetFirstSelected(false));
 
       mainform.Effektsequenzereffekte[Data^.Effektnummer].Startscene:=SzenenData^.ID;
       label19.Caption:=mainform.GetSceneInfo2(mainform.Effektsequenzereffekte[Data^.Effektnummer].Startscene, 'type')+': '+mainform.GetSceneInfo2(mainform.Effektsequenzereffekte[Data^.Effektnummer].Startscene, 'name')+' ('+mainform.GetSceneInfo2(mainform.Effektsequenzereffekte[Data^.Effektnummer].Startscene, 'desc')+')';
-
-      szenenverwaltung_formarray[length(szenenverwaltung_formarray)-1].Free;
-      setlength(szenenverwaltung_formarray,length(szenenverwaltung_formarray)-1);
       VST.Refresh;
     end;
+
+    szenenverwaltung_formarray[length(szenenverwaltung_formarray)-1].Free;
+    setlength(szenenverwaltung_formarray,length(szenenverwaltung_formarray)-1);
   end;
 end;
 
@@ -3805,7 +3737,9 @@ begin
       mainform.Effektsequenzereffekte[Data^.Effektnummer].Effektschritte[DataNew^.Position].einblendzeit:=0;
 
       // Hier nun die Kanaldaten einfügen
-      OriginalDevice:=geraetesteuerung.GetDevicePositionInDeviceArray(@addcolorandgobotoeffectform.DeviceListForExport[0]);
+      OriginalDevice:=-1;
+      if length(addcolorandgobotoeffectform.DeviceListForExport)>0 then
+        OriginalDevice:=geraetesteuerung.GetDevicePositionInDeviceArray(@addcolorandgobotoeffectform.DeviceListForExport[0]);
       setlength(mainform.Effektsequenzereffekte[Data^.Effektnummer].Effektschritte[DataNew^.Position].Devices, length(addcolorandgobotoeffectform.DeviceListForExport));
       for i:=0 to length(addcolorandgobotoeffectform.DeviceListForExport)-1 do
       begin
@@ -3835,13 +3769,13 @@ begin
             mainform.Effektsequenzereffekte[Data^.Effektnummer].Effektschritte[DataNew^.Position].Devices[i].ChanActive[k]:=(lowercase(mainform.Devices[myPosition].kanaltyp[k])=lowercase(addcolorandgobotoeffectform.Kanaltyp));
             if mainform.Effektsequenzereffekte[Data^.Effektnummer].Effektschritte[DataNew^.Position].Devices[i].ChanActive[k] then
             begin
-              if lowercase(addcolorandgobotoeffectform.Kanaltyp)='gobo1' then
+              if (lowercase(addcolorandgobotoeffectform.Kanaltyp)='gobo1') and (m<length(mainform.devices[myPosition].gobolevels)) then
                 mainform.Effektsequenzereffekte[Data^.Effektnummer].Effektschritte[DataNew^.Position].Devices[i].ChanValue[k]:=mainform.devices[myPosition].gobolevels[m]
-              else if lowercase(addcolorandgobotoeffectform.Kanaltyp)='gobo2' then
+              else if (lowercase(addcolorandgobotoeffectform.Kanaltyp)='gobo2') and (m<length(mainform.devices[myPosition].gobolevels2)) then
                 mainform.Effektsequenzereffekte[Data^.Effektnummer].Effektschritte[DataNew^.Position].Devices[i].ChanValue[k]:=mainform.devices[myPosition].gobolevels2[m]
-              else if lowercase(addcolorandgobotoeffectform.Kanaltyp)='color1' then
+              else if (lowercase(addcolorandgobotoeffectform.Kanaltyp)='color1') and (m<length(mainform.devices[myPosition].colorlevels)) then
                 mainform.Effektsequenzereffekte[Data^.Effektnummer].Effektschritte[DataNew^.Position].Devices[i].ChanValue[k]:=mainform.devices[myPosition].colorlevels[m]
-              else if lowercase(addcolorandgobotoeffectform.Kanaltyp)='color2' then
+              else if (lowercase(addcolorandgobotoeffectform.Kanaltyp)='color2') and (m<length(mainform.devices[myPosition].colorlevels2)) then
                 mainform.Effektsequenzereffekte[Data^.Effektnummer].Effektschritte[DataNew^.Position].Devices[i].ChanValue[k]:=mainform.devices[myPosition].colorlevels2[m];
             end;
           end;
@@ -3868,13 +3802,13 @@ begin
             mainform.Effektsequenzereffekte[Data^.Effektnummer].Effektschritte[DataNew^.Position].Devices[i].ChanActive[k]:=(lowercase(mainform.DeviceChannelNames[k])=lowercase(addcolorandgobotoeffectform.Kanaltyp));
             if mainform.Effektsequenzereffekte[Data^.Effektnummer].Effektschritte[DataNew^.Position].Devices[i].ChanActive[k] then
             begin
-              if lowercase(addcolorandgobotoeffectform.Kanaltyp)='gobo1' then
+              if (OriginalDevice>-1) and (lowercase(addcolorandgobotoeffectform.Kanaltyp)='gobo1') and (m<length(mainform.devices[OriginalDevice].gobolevels)) then
                 mainform.Effektsequenzereffekte[Data^.Effektnummer].Effektschritte[DataNew^.Position].Devices[i].ChanValue[k]:=mainform.devices[OriginalDevice].gobolevels[m]
-              else if lowercase(addcolorandgobotoeffectform.Kanaltyp)='gobo2' then
+              else if (OriginalDevice>-1) and (lowercase(addcolorandgobotoeffectform.Kanaltyp)='gobo2') and (m<length(mainform.devices[OriginalDevice].gobolevels2)) then
                 mainform.Effektsequenzereffekte[Data^.Effektnummer].Effektschritte[DataNew^.Position].Devices[i].ChanValue[k]:=mainform.devices[OriginalDevice].gobolevels2[m]
-              else if lowercase(addcolorandgobotoeffectform.Kanaltyp)='color1' then
+              else if (OriginalDevice>-1) and (lowercase(addcolorandgobotoeffectform.Kanaltyp)='color1') and (m<length(mainform.devices[OriginalDevice].colorlevels)) then
                 mainform.Effektsequenzereffekte[Data^.Effektnummer].Effektschritte[DataNew^.Position].Devices[i].ChanValue[k]:=mainform.devices[OriginalDevice].colorlevels[m]
-              else if lowercase(addcolorandgobotoeffectform.Kanaltyp)='color2' then
+              else if (OriginalDevice>-1) and (lowercase(addcolorandgobotoeffectform.Kanaltyp)='color2') and (m<length(mainform.devices[OriginalDevice].colorlevels2)) then
                 mainform.Effektsequenzereffekte[Data^.Effektnummer].Effektschritte[DataNew^.Position].Devices[i].ChanValue[k]:=mainform.devices[OriginalDevice].colorlevels2[m];
             end;
           end;

@@ -1959,12 +1959,7 @@ begin
                     end;
                   end;
 
-                  if (length(mainform.Effektsequenzereffekte)>1) and (position<length(mainform.Effektsequenzereffekte)-1) then
-                  for i:=position to length(mainform.Effektsequenzereffekte)-2 do
-                  begin
-                    effektsequenzer.CopyEffect(i+1,i,true);
-                  end;
-                  setlength(mainform.Effektsequenzereffekte,length(mainform.Effektsequenzereffekte)-1);
+                  effektsequenzer.DeleteEffect(position);
                   DeleteTreeNode:=true;
                 end;
 
@@ -2189,7 +2184,7 @@ begin
 
             if (sceneinuse=false) or (askforremovingform.modalresult=mrOK) then
             begin
-              for i:=0 to length(mainform.DeviceScenes)-1 do
+              for i:=0 to length(mainform.Effektsequenzereffekte)-1 do
               begin
                 if IsEqualGUID(Data^.ID, mainform.Effektsequenzereffekte[i].ID) then
                 begin
@@ -2198,12 +2193,7 @@ begin
                 end;
               end;
 
-              if (length(mainform.Effektsequenzereffekte)>1) and (position<length(mainform.Effektsequenzereffekte)-1) then
-              for i:=position to length(mainform.Effektsequenzereffekte)-2 do
-              begin
-                effektsequenzer.CopyEffect(i+1,i,true);
-              end;
-              setlength(mainform.Effektsequenzereffekte,length(mainform.Effektsequenzereffekte)-1);
+              effektsequenzer.DeleteEffect(position);
               DeleteTreeNode:=true;
             end;
 
@@ -3112,12 +3102,14 @@ begin
               setlength(mainform.Bewegungsszenen[length(mainform.Bewegungsszenen)-1].Devices,length(mainform.Bewegungsszenen[position].Devices));
               setlength(mainform.BewegungsszenenAktiv[length(mainform.BewegungsszenenAktiv)-1].Zeit,length(mainform.BewegungsszenenAktiv[position].Zeit));
               setlength(mainform.BewegungsszenenAktiv[length(mainform.BewegungsszenenAktiv)-1].Position,length(mainform.BewegungsszenenAktiv[position].Position));
+              setlength(mainform.BewegungsszenenAktiv[length(mainform.BewegungsszenenAktiv)-1].Repeats,length(mainform.BewegungsszenenAktiv[position].Repeats));
               setlength(mainform.BewegungsszenenZeit[length(mainform.BewegungsszenenZeit)-1],length(mainform.BewegungsszenenZeit[position]));
 
               for i:=0 to length(mainform.Bewegungsszenen[position].Devices)-1 do
               begin
                 setlength(mainform.BewegungsszenenAktiv[length(mainform.Bewegungsszenen)-1].Zeit[i],length(mainform.BewegungsszenenAktiv[position].Zeit[i]));
                 setlength(mainform.BewegungsszenenAktiv[length(mainform.Bewegungsszenen)-1].Position[i],length(mainform.BewegungsszenenAktiv[position].Position[i]));
+                setlength(mainform.BewegungsszenenAktiv[length(mainform.Bewegungsszenen)-1].Repeats[i],length(mainform.BewegungsszenenAktiv[position].Repeats[i]));
                 setlength(mainform.BewegungsszenenZeit[length(mainform.Bewegungsszenen)-1][i],length(mainform.BewegungsszenenZeit[position][i]));
 
                 mainform.Bewegungsszenen[length(mainform.Bewegungsszenen)-1].Devices[i].ID:=mainform.Bewegungsszenen[position].Devices[i].ID;

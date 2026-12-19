@@ -754,6 +754,7 @@ begin
         end;
       end;
     end;
+    LReg.Free;
     SaveValues;
 	end;
 end;
@@ -1202,15 +1203,20 @@ begin
 
   if szenenverwaltung_formarray[length(szenenverwaltung_formarray)-1].ShowModal=mrOK then
   begin
-    if szenenverwaltung_formarray[length(szenenverwaltung_formarray)-1].VST.SelectedCount=0 then exit;
-    SzenenData:=szenenverwaltung_formarray[length(szenenverwaltung_formarray)-1].VST.GetNodeData(szenenverwaltung_formarray[length(szenenverwaltung_formarray)-1].VST.FocusedNode);
+    if szenenverwaltung_formarray[length(szenenverwaltung_formarray)-1].VST.SelectedCount=0 then
+    begin
+      szenenverwaltung_formarray[length(szenenverwaltung_formarray)-1].Free;
+      setlength(szenenverwaltung_formarray,length(szenenverwaltung_formarray)-1);
+      exit;
+    end;
+    SzenenData:=szenenverwaltung_formarray[length(szenenverwaltung_formarray)-1].VST.GetNodeData(szenenverwaltung_formarray[length(szenenverwaltung_formarray)-1].VST.GetFirstSelected(false));
 
     mainform.BeatImpuls.SceneOnBeatLost:=SzenenData^.ID;
     label19.Caption:=mainform.GetSceneInfo2(mainform.BeatImpuls.SceneOnBeatLost, 'type')+': '+mainform.GetSceneInfo2(mainform.BeatImpuls.SceneOnBeatLost, 'name')+' ('+mainform.GetSceneInfo2(mainform.BeatImpuls.SceneOnBeatLost, 'desc')+')';
-
-    szenenverwaltung_formarray[length(szenenverwaltung_formarray)-1].Free;
-    setlength(szenenverwaltung_formarray,length(szenenverwaltung_formarray)-1);
   end;
+
+  szenenverwaltung_formarray[length(szenenverwaltung_formarray)-1].Free;
+  setlength(szenenverwaltung_formarray,length(szenenverwaltung_formarray)-1);
 end;
 
 procedure Tbeatform.editstopscenebtnClick(Sender: TObject);
@@ -1228,15 +1234,20 @@ begin
 
   if szenenverwaltung_formarray[length(szenenverwaltung_formarray)-1].ShowModal=mrOK then
   begin
-    if szenenverwaltung_formarray[length(szenenverwaltung_formarray)-1].VST.SelectedCount=0 then exit;
-    SzenenData:=szenenverwaltung_formarray[length(szenenverwaltung_formarray)-1].VST.GetNodeData(szenenverwaltung_formarray[length(szenenverwaltung_formarray)-1].VST.FocusedNode);
+    if szenenverwaltung_formarray[length(szenenverwaltung_formarray)-1].VST.SelectedCount=0 then
+    begin
+      szenenverwaltung_formarray[length(szenenverwaltung_formarray)-1].Free;
+      setlength(szenenverwaltung_formarray,length(szenenverwaltung_formarray)-1);
+      exit;
+    end;
+    SzenenData:=szenenverwaltung_formarray[length(szenenverwaltung_formarray)-1].VST.GetNodeData(szenenverwaltung_formarray[length(szenenverwaltung_formarray)-1].VST.GetFirstSelected(false));
 
     mainform.BeatImpuls.SceneOnBeatStart:=SzenenData^.ID;
     label17.Caption:=mainform.GetSceneInfo2(mainform.BeatImpuls.SceneOnBeatStart, 'type')+': '+mainform.GetSceneInfo2(mainform.BeatImpuls.SceneOnBeatStart, 'name')+' ('+mainform.GetSceneInfo2(mainform.BeatImpuls.SceneOnBeatStart, 'desc')+')';
-
-    szenenverwaltung_formarray[length(szenenverwaltung_formarray)-1].Free;
-    setlength(szenenverwaltung_formarray,length(szenenverwaltung_formarray)-1);
   end;
+
+  szenenverwaltung_formarray[length(szenenverwaltung_formarray)-1].Free;
+  setlength(szenenverwaltung_formarray,length(szenenverwaltung_formarray)-1);
 end;
 
 procedure Tbeatform.removestartscenebtnClick(Sender: TObject);
