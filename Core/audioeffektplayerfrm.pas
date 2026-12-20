@@ -12,13 +12,37 @@ uses
   Bass, bass_fx, CommonTypes, spectrum_vis, osc_vis, CheckLst, Menus,
   szenenverwaltung, Registry, JvToolEdit, EstimatedTime, PngBitBtn,
   GR32, GDIPAPI, GDIPOBJ, pngimage, gnugettext, MMSystem, TB2Item, TB2Dock,
-  TB2Toolbar, messagesystem, SVATimer, JvExControls, JvLabel;
+  TB2Toolbar, messagesystem, SVATimer, JvExControls, JvLabel,
+  SyncObjs;
 
 const
   maxaudioeffektlayers = 8;
   maxzoom=256;
 
 type
+  // Verweis auf einen Effekt mit seiner Position, für die zeitlich sortierte Ausführung
+  TEffectRef = record
+    Layer, Index:integer;
+    Position:single;
+  end;
+  TEffectRefs = array of TEffectRef;
+
+  // Wellenform: maxzoom Einträge je Pixel der Anzeigebreite, Eintrag i reicht bis zur Zeit Time[i]
+  TPeakArray = array of smallint;
+  TTimeArray = array of Single;
+  TWaveformPeaks = record
+    L_min, L_max, R_min, R_max : TPeakArray;
+    Time : TTimeArray;
+  end;
+  TPeak = record
+    maxL, minL, maxR, minR : integer;
+  end;
+  TWaveformKey = record
+    Version, Width, Height, Mode, Position, BytesPerPixel, Zoom : integer;
+    Scaling, HeightScaling : double;
+    Stereo, TwoColor : boolean;
+  end;
+
   PTreeData = ^TTreeData;
   TTreeData = record
     NodeType: integer; // 0 Einfache Szenen, 1 Geräteszenen, 2 Audioszenen, 3 Bewegungsszenen, 4 Befehle, 5 Kombinationsszenen, 6 Presets, 7 Automatikszenen, 8 Effekt, 9 MediaCenter Szenen
@@ -440,14 +464,24 @@ type
     _scrollbpp:dword;
     _mousepos : integer;
     _dragtimeline : boolean;
-    _wavebufL_min : array of smallint;
-    _wavebufL_max : array of smallint;
-    _wavebufR_min : array of smallint;
-    _wavebufR_max : array of smallint;
-    _wavebufTime : array of Single;
-    _wavedecodeb : array of smallint;
+    _wavebufL_min : TPeakArray;
+    _wavebufL_max : TPeakArray;
+    _wavebufR_min : TPeakArray;
+    _wavebufR_max : TPeakArray;
+    _wavebufTime : TTimeArray;
+    ScanLock : TCriticalSection;
+    ScanResult : TWaveformPeaks;
+    ScanFinished : boolean;
+    RunningScans : integer;
+    WaveformVersion : integer;
+    WaveformBitmap : TBitmap;
+    WaveformKey : TWaveformKey;
+    BPMPercent : integer;
+    EffectsDoneUntil : double;  // Effekte bis zu dieser Position sind bereits behandelt
+    LastScanPosition : double;  // Wiedergabeposition bei der letzten Effektsuche
+    EffectRun : integer;        // ändert sich bei Pause, Stop und Dateiwechsel
+    LastTimecodeTick : cardinal;
     zoomvert:integer;
-    wavposa : integer;
     counta : integer;
     moving:boolean;
   public
@@ -482,7 +516,15 @@ type
     procedure RecordAudioeffekt(fadetime: Integer); overload;
     procedure RecordAudioeffekt(ID: TGUID; StopScene:boolean); overload;
     procedure RecordAudioeffekt(ID: TGUID; StopScene:boolean; Layer: integer; IgnoreRecordMode: boolean); overload;
+    function CurrentPosition:double;
+    procedure PositionChanged(Dragging:boolean=false);
+    function CollectEffects(AFrom, ATo:double; var List:TEffectRefs):integer;
+    procedure MarkEffectPassed(Layer, Effect:integer);
+    procedure ExecuteEffects(ATo:double);
+    procedure StartScan;
     procedure ScanPeaks(decoder: HSTREAM);
+    procedure TakeScanResult;
+    procedure SeekWaveformPosition(position:single);
     procedure DrawSpectrum(_Buffer:TCanvas);
     procedure DrawTimeline(_Buffer:TCanvas);
     procedure DrawEffects(_Buffer:TCanvas);
@@ -527,9 +569,8 @@ end;
 // get the bpm process detection in percents of a decoding channel
 procedure GetBPM_Process(chan: DWORD; percent: single); stdcall;
 begin
-  // update the progress bar
-  audioeffektplayerform.bpmprogress.position := round(percent);
-  audioeffektplayerform.bpmprogress.visible:=percent<90;
+  // Aufruf kommt aus einem BASS-Thread, daher nur merken. Die Anzeige erfolgt im audioeffekttimer
+  audioeffektplayerform.BPMPercent := round(percent);
 end;
 
 {-----------------------------------------
@@ -614,6 +655,9 @@ begin
   _Buffer := TBitmap32.Create;
   _Buffer.Width:= audioeffektplayerform.waveform.Width;
   _Buffer.Height:= audioeffektplayerform.waveform.Height;
+  ScanLock := TCriticalSection.Create;
+  WaveformBitmap := TBitmap.Create;
+  BPMPercent := -1;
 
   bpmrefreshperiod:=10;
   bpmvalue:=60.0;
@@ -630,7 +674,6 @@ begin
   setlength(_wavebufR_max, maxlength);
   setlength(_wavebufR_min, maxlength);
   setlength(_wavebufTime, maxlength);
-  setlength(_wavedecodeb, maxlength);
 
   dontscanforeffects:=true;
   effectsenabled:=true;
@@ -706,7 +749,7 @@ begin
   LReg.Free;
 
   for j:=1 to maxaudioeffektlayers do
-	  for i:=0 to maxaudioeffekte[j]-1 do
+	  for i:=0 to length(_effektaudioeffektpassed[j])-1 do
   		_effektaudioeffektpassed[j][i]:=false;
 
   AudioeffectSpectrum   := TSpectrum.Create(waveform.Width, waveform.Height);
@@ -974,13 +1017,9 @@ begin
 
     if _scaling<>maxzoom then
     begin
-      position:=(BASS_ChannelGetPosition(_chan[0], BASS_POS_BYTE) div _bpp - _scroll);
-
-      while (trunc(position)>0) do
-      begin
-        position:=(BASS_ChannelGetPosition(_chan[0], BASS_POS_BYTE) div _bpp - _scroll);
-        _scroll:=_scroll+1;
-      end;
+      position:=BASS_ChannelGetPosition(_chan[0], BASS_POS_BYTE) div _bpp;
+      if position>_scroll then
+        _scroll:=position+1;
     end;
     if (BASS_ChannelGetLength(_chan[0], BASS_POS_BYTE) div _bpp)-waveform.Width>0 then
       waveform_scrollbar.Max:=(BASS_ChannelGetLength(_chan[0], BASS_POS_BYTE) div _bpp)-waveform.Width;
@@ -1006,13 +1045,9 @@ begin
 
     if _scaling<>1 then
     begin
-      position:=(BASS_ChannelGetPosition(_chan[0], BASS_POS_BYTE) div _bpp - _scroll);
-
-      while position<>0 do
-      begin
-        position:=(BASS_ChannelGetPosition(_chan[0], BASS_POS_BYTE) div _bpp - _scroll);
-        _scroll:=_scroll+1;
-      end;
+      position:=BASS_ChannelGetPosition(_chan[0], BASS_POS_BYTE) div _bpp;
+      if position>0 then
+        _scroll:=position+1;
     end;
     if (BASS_ChannelGetLength(_chan[0], BASS_POS_BYTE) div _bpp)-waveform.Width>0 then
       waveform_scrollbar.Max:=(BASS_ChannelGetLength(_chan[0], BASS_POS_BYTE) div _bpp)-waveform.Width;
@@ -1415,9 +1450,10 @@ begin
 
   for j:=1 to maxaudioeffektlayers do
 	begin
-    for i:=0 to maxaudioeffekte[j]-1 do
+    for i:=0 to length(mainform.Effektaudiodatei_record.layer[j].effekt)-1 do
     begin
-     	_effektaudioeffektpassed[j][i]:=false;
+      if i<length(_effektaudioeffektpassed[j]) then
+        _effektaudioeffektpassed[j][i]:=false;
       if mainform.Effektaudiodatei_record.layer[j].effekt[i].UseIDScene then
         mainform.StopSceneWithoutRecord(mainform.Effektaudiodatei_record.layer[j].effekt[i].ID);
     end;
@@ -1436,6 +1472,9 @@ begin
       videoscreenform.Filtergraph4.Pause;
   end;
 
+  GetAudioeffektTimer.Enabled:=false;
+  inc(EffectRun);
+
   BASS_ChannelPause(_chan[0]);
   BASS_ChannelPause(_chan[1]);
   BASS_ChannelPause(_chan[2]);
@@ -1444,7 +1483,7 @@ begin
   BASS_ChannelSetPosition(_chan[1],BASS_ChannelGetPosition(_chan[0], BASS_POS_BYTE), BASS_POS_BYTE);
   BASS_ChannelSetPosition(_chan[2],BASS_ChannelGetPosition(_chan[0], BASS_POS_BYTE), BASS_POS_BYTE);
   BASS_ChannelSetPosition(_chan[3],BASS_ChannelGetPosition(_chan[0], BASS_POS_BYTE), BASS_POS_BYTE);
-  LastPosition:=BASS_ChannelBytes2Seconds(_chan[0],BASS_ChannelGetPosition(_chan[0], BASS_POS_BYTE));
+  PositionChanged;
 
   audioeffektplaytimer.enabled:=false;
 
@@ -1701,7 +1740,7 @@ begin
 
   		    // gesamte Arrays um ein Element kürzen
   	      setlength(mainform.Effektaudiodatei_record.layer[_audioeffektlayer].effekt,length(mainform.Effektaudiodatei_record.layer[_audioeffektlayer].effekt)-1);
-  	      setlength(_effektaudioeffektpassed[_audioeffektlayer],length(_effektaudioeffektpassed[_audioeffektlayer])-1);
+  	      setlength(_effektaudioeffektpassed[_audioeffektlayer],length(mainform.Effektaudiodatei_record.layer[_audioeffektlayer].effekt));
   	      setlength(active,length(active)-1);
   	      maxaudioeffekte[_audioeffektlayer]:=maxaudioeffekte[_audioeffektlayer]-1;
         end;
@@ -1769,7 +1808,7 @@ begin
 
     // Effektarrays um 1 erhöhen
    	setlength(mainform.Effektaudiodatei_record.layer[_audioeffektlayer].effekt,length(mainform.Effektaudiodatei_record.layer[_audioeffektlayer].effekt)+1);
-    setlength(_effektaudioeffektpassed[_audioeffektlayer],length(_effektaudioeffektpassed[_audioeffektlayer])+1);
+    setlength(_effektaudioeffektpassed[_audioeffektlayer],length(mainform.Effektaudiodatei_record.layer[_audioeffektlayer].effekt));
     maxaudioeffekte[_audioeffektlayer]:=maxaudioeffekte[_audioeffektlayer]+1;
     j:=j+1;
 
@@ -1817,7 +1856,7 @@ begin
 
       // Effektarrays um 1 erhöhen
       setlength(mainform.Effektaudiodatei_record.layer[_audioeffektlayer].effekt,length(mainform.Effektaudiodatei_record.layer[_audioeffektlayer].effekt)+1);
-      setlength(_effektaudioeffektpassed[_audioeffektlayer],length(_effektaudioeffektpassed[_audioeffektlayer])+1);
+      setlength(_effektaudioeffektpassed[_audioeffektlayer],length(mainform.Effektaudiodatei_record.layer[_audioeffektlayer].effekt));
       maxaudioeffekte[_audioeffektlayer]:=maxaudioeffekte[_audioeffektlayer]+1;
     	j:=j+1;
 
@@ -1896,13 +1935,13 @@ begin
     LockWindow(effektliste.Handle);
     if maxaudioeffekte[_audioeffektlayer]>0 then
     begin
+      effektliste.RowCount:=maxaudioeffekte[_audioeffektlayer]+1;
       for i:=0 to maxaudioeffekte[_audioeffektlayer]-1 do
       begin
         effektnummer_str:=inttostr(i);
         if length(effektnummer_str)<2 then effektnummer_str:='0'+effektnummer_str;
         if length(effektnummer_str)<3 then effektnummer_str:='0'+effektnummer_str;
         if length(effektnummer_str)<4 then effektnummer_str:='0'+effektnummer_str;
-        effektliste.RowCount:=i+2;
         effektliste.Cells[1,i+1]:=effektnummer_str; // Effektnummer
 
         t:=trunc(mainform.Effektaudiodatei_record.layer[_audioeffektlayer].effekt[i].audioeffektposition*1000);
@@ -2283,6 +2322,8 @@ begin
   if not mainform.UserAccessGranted(2, false) then exit;
 
   dontscanforeffects:=true;
+  GetAudioeffektTimer.Enabled:=false;
+  inc(EffectRun);
   if (length(audioeffektfilenamebox.Items.Strings[audioeffektfilenamebox.ItemIndex])>4) and
     not (audioeffektfilenamebox.ItemIndex=audioeffektfilenamebox.Items.Count-1) then
   begin
@@ -2417,9 +2458,10 @@ begin
       maxaudioeffekte[j]:=length(mainform.Effektaudiodatei_record.layer[j].effekt);
       setlength(_effektaudioeffektpassed[j],maxaudioeffekte[j]);
       if maxaudioeffekte[j]>0 then
-        for i:=0 to maxaudioeffekte[j]-1 do
+        for i:=0 to length(mainform.Effektaudiodatei_record.layer[j].effekt)-1 do
         begin
-          _effektaudioeffektpassed[j][i]:=false;
+          if i<length(_effektaudioeffektpassed[j]) then
+            _effektaudioeffektpassed[j][i]:=false;
           if mainform.Effektaudiodatei_record.layer[j].effekt[i].UseIDScene then
             mainform.StopSceneWithoutRecord(mainform.Effektaudiodatei_record.layer[j].effekt[i].ID);
         end;
@@ -2440,7 +2482,7 @@ begin
     BASS_ChannelSetPosition(_chan[1],BASS_ChannelSeconds2Bytes(_chan[0], 0), BASS_POS_BYTE);
     BASS_ChannelSetPosition(_chan[2],BASS_ChannelSeconds2Bytes(_chan[0], 0), BASS_POS_BYTE);
     BASS_ChannelSetPosition(_chan[3],BASS_ChannelSeconds2Bytes(_chan[0], 0), BASS_POS_BYTE);
-    LastPosition:=BASS_ChannelBytes2Seconds(_chan[0],BASS_ChannelGetPosition(_chan[0], BASS_POS_BYTE));
+    PositionChanged;
 
     audioeffektplaytimer.enabled:=false;
     audioeffektscrollbar.Position:=0;
@@ -2478,18 +2520,21 @@ begin
 
     effektaudioeffektefilename := mainform.effektaudio_record[audioeffektfilenamebox.ItemIndex].audiopfad+mainform.effektaudio_record[audioeffektfilenamebox.ItemIndex].audiodatei;
 
-    _chan[0] := BASS_StreamCreateFile(false, PChar(effektaudioeffektefilename), 0, 0, BASS_STREAM_DECODE);
-    _chan[1] := BASS_StreamCreateFile(false, PChar(effektaudioeffektefilename), 0, 0, BASS_SPEAKER_REAR);
-    _chan[2] := BASS_StreamCreateFile(false, PChar(effektaudioeffektefilename), 0, 0, BASS_SPEAKER_CENLFE);
-    _chan[3] := BASS_StreamCreateFile(false, PChar(effektaudioeffektefilename), 0, 0, BASS_SPEAKER_REAR2);
+    _chan[0] := BASS_StreamCreateFile(false, PChar(effektaudioeffektefilename), 0, 0, BASS_STREAM_DECODE OR BASS_STREAM_PRESCAN);
+    _chan[1] := BASS_StreamCreateFile(false, PChar(effektaudioeffektefilename), 0, 0, BASS_SPEAKER_REAR OR BASS_STREAM_PRESCAN);
+    _chan[2] := BASS_StreamCreateFile(false, PChar(effektaudioeffektefilename), 0, 0, BASS_SPEAKER_CENLFE OR BASS_STREAM_PRESCAN);
+    _chan[3] := BASS_StreamCreateFile(false, PChar(effektaudioeffektefilename), 0, 0, BASS_SPEAKER_REAR2 OR BASS_STREAM_PRESCAN);
 
+    ScanLock.Enter;
     _decodechan := BASS_StreamCreateFile(false, PChar(effektaudioeffektefilename), 0, 0, BASS_STREAM_DECODE OR BASS_MP3_SETPOS);
+    ScanLock.Leave;
 
     // BPM-Erkennung
     BASS_ChannelGetInfo(_chan[0], info);
     _chan[0] := BASS_FX_TempoCreate(_chan[0], BASS_SAMPLE_LOOP Or BASS_FX_FREESOURCE);
     BASS_ChannelSetAttribute(_chan[0], BASS_ATTRIB_TEMPO, 0); // +-30 ist möglich
     BASS_ChannelSetAttribute(_chan[0], BASS_ATTRIB_VOL, 1.0);
+    PositionChanged;
 
     DecodingBPM(true, AktuellePosition, AktuellePosition+bpmscanlength);
 
@@ -2603,7 +2648,7 @@ begin
       waveform_zoomin.Enabled:=true;
       waveform_zoomout.Enabled:=true;
       Scrollbar1.Max:=trunc(BASS_ChannelBytes2Seconds(_chan[0],BASS_ChannelGetLength(_chan[0], BASS_POS_BYTE)));
-      TScanThread.create(_decodechan);
+      StartScan;
     end;
   end;
 end;
@@ -2741,8 +2786,8 @@ begin
     if ((Repeataktiviert.Checked) and (BASS_ChannelIsActive(_chan[0]) = BASS_ACTIVE_PLAYING) and (mainform.Effektaudiodatei_record.repeatjump<=position) and not (position>mainform.Effektaudiodatei_record.repeatjump+100000)) then
     begin
       for j:=1 to maxaudioeffektlayers do
-	      for i:=0 to maxaudioeffekte[j]-1 do
-          if (BASS_ChannelSeconds2Bytes(_chan[0],mainform.Effektaudiodatei_record.layer[j].effekt[i].audioeffektposition)>mainform.Effektaudiodatei_record.repeatdestination) then
+	      for i:=0 to length(mainform.Effektaudiodatei_record.layer[j].effekt)-1 do
+          if (i<length(_effektaudioeffektpassed[j])) and (BASS_ChannelSeconds2Bytes(_chan[0],mainform.Effektaudiodatei_record.layer[j].effekt[i].audioeffektposition)>mainform.Effektaudiodatei_record.repeatdestination) then
       			_effektaudioeffektpassed[j][i]:=false;
 
       BASS_ChannelSetPosition(_chan[0],mainform.Effektaudiodatei_record.repeatdestination);
@@ -2765,7 +2810,7 @@ begin
       BASS_ChannelSetPosition(_chan[1],(_scroll)*_bpp, BASS_POS_BYTE);
       BASS_ChannelSetPosition(_chan[2],(_scroll)*_bpp, BASS_POS_BYTE);
       BASS_ChannelSetPosition(_chan[3],(_scroll)*_bpp, BASS_POS_BYTE);
-      LastPosition:=BASS_ChannelBytes2Seconds(_chan[0],BASS_ChannelGetPosition(_chan[0], BASS_POS_BYTE));
+      PositionChanged;
     end;
   end;
 end;
@@ -2828,7 +2873,7 @@ begin
           BASS_ChannelSetPosition(_chan[1],(dword(x)+_scroll)*_bpp, BASS_POS_BYTE);
           BASS_ChannelSetPosition(_chan[2],(dword(x)+_scroll)*_bpp, BASS_POS_BYTE);
           BASS_ChannelSetPosition(_chan[3],(dword(x)+_scroll)*_bpp, BASS_POS_BYTE);
-          LastPosition:=BASS_ChannelBytes2Seconds(_chan[0],BASS_ChannelGetPosition(_chan[0], BASS_POS_BYTE));
+          PositionChanged;
 
           if videoscreenform<>nil then
           if (videoscreenform.Showing) then
@@ -3005,7 +3050,7 @@ begin
           BASS_ChannelSetPosition(_chan[1],(dword(x)+_scroll)*_bpp, BASS_POS_BYTE);
           BASS_ChannelSetPosition(_chan[2],(dword(x)+_scroll)*_bpp, BASS_POS_BYTE);
           BASS_ChannelSetPosition(_chan[3],(dword(x)+_scroll)*_bpp, BASS_POS_BYTE);
-          LastPosition:=BASS_ChannelBytes2Seconds(_chan[0],BASS_ChannelGetPosition(_chan[0], BASS_POS_BYTE));
+          PositionChanged(true);
           if videoscreenform<>nil then
           if (videoscreenform.Showing) then
           begin
@@ -3029,7 +3074,7 @@ begin
             BASS_ChannelSetPosition(_chan[1],BASS_ChannelSeconds2Bytes(_chan[1],_wavebufTime[trunc(X1*(maxzoom/_scaling)-X*(maxzoom/_scaling) + mousedownposition)]), BASS_POS_BYTE);
             BASS_ChannelSetPosition(_chan[2],BASS_ChannelSeconds2Bytes(_chan[2],_wavebufTime[trunc(X1*(maxzoom/_scaling)-X*(maxzoom/_scaling) + mousedownposition)]), BASS_POS_BYTE);
             BASS_ChannelSetPosition(_chan[3],BASS_ChannelSeconds2Bytes(_chan[3],_wavebufTime[trunc(X1*(maxzoom/_scaling)-X*(maxzoom/_scaling) + mousedownposition)]), BASS_POS_BYTE);
-            LastPosition:=BASS_ChannelBytes2Seconds(_chan[0],BASS_ChannelGetPosition(_chan[0], BASS_POS_BYTE));
+            PositionChanged(true);
           end;
         end else if ScrolltimelineCheckbox.Checked then
         begin
@@ -3038,7 +3083,7 @@ begin
           BASS_ChannelSetPosition(_chan[1],BASS_ChannelSeconds2Bytes(_chan[1],(dword(x)+_scroll)*_bpp), BASS_POS_BYTE);
           BASS_ChannelSetPosition(_chan[2],BASS_ChannelSeconds2Bytes(_chan[2],(dword(x)+_scroll)*_bpp), BASS_POS_BYTE);
           BASS_ChannelSetPosition(_chan[3],BASS_ChannelSeconds2Bytes(_chan[3],(dword(x)+_scroll)*_bpp), BASS_POS_BYTE);
-          LastPosition:=BASS_ChannelBytes2Seconds(_chan[0],BASS_ChannelGetPosition(_chan[0], BASS_POS_BYTE));
+          PositionChanged(true);
         end;
       end;
     end;
@@ -3097,14 +3142,14 @@ begin
 
     if Shift=[ssShift] then
     for j:=1 to maxaudioeffektlayers do
-      for i:=0 to maxaudioeffekte[j]-1 do
+      for i:=0 to length(_effektaudioeffektpassed[j])-1 do
   			_effektaudioeffektpassed[j][i]:=false;
 
     if (destinationlayer<>mouseoverlayer) and (mouseovereffect>-1) and (copyeffecttothelayer) then
     begin
       copyeffecttothelayer:=false;
       setlength(mainform.Effektaudiodatei_record.layer[destinationlayer].effekt,length(mainform.Effektaudiodatei_record.layer[destinationlayer].effekt)+1);
-      setlength(_effektaudioeffektpassed[destinationlayer],length(_effektaudioeffektpassed[destinationlayer])+1);
+      setlength(_effektaudioeffektpassed[destinationlayer],length(mainform.Effektaudiodatei_record.layer[destinationlayer].effekt));
       maxaudioeffekte[destinationlayer]:=maxaudioeffekte[destinationlayer]+1;
 
       CopyEffekt(mouseovereffect,length(mainform.Effektaudiodatei_record.layer[destinationlayer].effekt)-1,mouseoverlayer,destinationlayer);
@@ -3119,7 +3164,7 @@ begin
 
         // gesamte Arrays um ein Element kürzen
         setlength(mainform.Effektaudiodatei_record.layer[mouseoverlayer].effekt,length(mainform.Effektaudiodatei_record.layer[mouseoverlayer].effekt)-1);
-        setlength(_effektaudioeffektpassed[mouseoverlayer],length(_effektaudioeffektpassed[mouseoverlayer])-1);
+        setlength(_effektaudioeffektpassed[mouseoverlayer],length(mainform.Effektaudiodatei_record.layer[mouseoverlayer].effekt));
         setlength(active,length(active)-1);
         maxaudioeffekte[mouseoverlayer]:=maxaudioeffekte[mouseoverlayer]-1;
       end;
@@ -3140,7 +3185,7 @@ begin
       EditEffekt.Click;
   end;
 
-  if mouseoverlayer>0 then
+  if (mouseoverlayer>0) and (mouseovereffect>-1) then
   begin
     if length(mainform.Effektaudiodatei_record.layer[mouseoverlayer].effekt)>1 then
       EffektSort(Low(mainform.Effektaudiodatei_record.layer[mouseoverlayer].effekt),High(mainform.Effektaudiodatei_record.layer[mouseoverlayer].effekt), mouseoverlayer);
@@ -3160,9 +3205,9 @@ begin
 
   if _audioeffektlayer>0 then
   begin
-  	for i:=0 to effektliste.RowCount-1 do
+  	for i:=0 to length(active)-2 do
     begin
-    	if active[i+1] then
+    	if active[i+1] and (i<length(mainform.Effektaudiodatei_record.layer[_audioeffektlayer].effekt)) then
       begin
         PlayEffectScene(_audioeffektlayer, i, false);
       end;
@@ -3181,13 +3226,14 @@ begin
 
   if _audioeffektlayer>0 then
   begin
-  	for i:=0 to length(active)-1 do
+  	for i:=0 to length(active)-2 do
     begin
-    	if active[i+1] then
+      if (not active[i+1]) or (i>=length(mainform.Effektaudiodatei_record.layer[_audioeffektlayer].effekt)) then continue;
+
+      if mainform.Effektaudiodatei_record.layer[_audioeffektlayer].effekt[i].UseIDScene then
       begin
-        if mainform.Effektaudiodatei_record.layer[_audioeffektlayer].effekt[i].UseIDScene then
-          mainform.StopSceneWithoutRecord(mainform.Effektaudiodatei_record.layer[_audioeffektlayer].effekt[i].ID);
-      end  else
+        mainform.StopSceneWithoutRecord(mainform.Effektaudiodatei_record.layer[_audioeffektlayer].effekt[i].ID);
+      end else
       begin
         // Geräteszene stoppen
         for k:=0 to length(mainform.Effektaudiodatei_record.layer[_audioeffektlayer].effekt[i].Devices)-1 do
@@ -3225,7 +3271,7 @@ begin
   begin
   	move:=strtoint(InputBox(_('Verschieben von Effekt'),_('Um wie viele Millisekunden sollen die markierten Effekte verschoben werden:'),'0'));
 
-  	for i:=0 to length(active)-1 do
+  	for i:=0 to length(active)-2 do
     	if active[i+1] then
         mainform.Effektaudiodatei_record.layer[_audioeffektlayer].effekt[i].audioeffektposition:=mainform.Effektaudiodatei_record.layer[_audioeffektlayer].effekt[i].audioeffektposition+(move/1000);
 
@@ -3684,6 +3730,14 @@ var
   CurrentPosition:Double;
 begin
 // This timer draws the waveform in the audioeffectplayer
+  TakeScanResult;
+
+  if BPMPercent>=0 then
+  begin
+    bpmprogress.position := BPMPercent;
+    bpmprogress.visible := BPMPercent<90;
+    BPMPercent := -1;
+  end;
 
   if Anzeigedeaktivieren1.checked then
   begin
@@ -3815,9 +3869,9 @@ end;
 procedure Taudioeffektplayerform.audioeffektplaytimerTimer(
   Sender: TObject);
 var
-	t: integer;
+	t,Run: integer;
   h,min,s,ms:string;
-  CurrentPosition:Double;
+  CurrentPosition,Duration:Double;
 begin
   if mainform.shutdown then exit;
 
@@ -3845,9 +3899,17 @@ begin
     //  StopEffektaudio.Enabled:=true;
 
     // Am Ende stoppen
-    if (CurrentPosition>=(BASS_ChannelBytes2Seconds(_chan[0],BASS_ChannelGetLength(_chan[0], BASS_POS_BYTE))-0.5)) or (LastPosition>CurrentPosition) then //    if BASS_ChannelGetPosition(_chan[0], BASS_POS_BYTE)>=(BASS_ChannelGetLength(_chan[0], BASS_POS_BYTE)-20000) then
+    Duration:=BASS_ChannelBytes2Seconds(_chan[0],BASS_ChannelGetLength(_chan[0], BASS_POS_BYTE));
+    if (CurrentPosition>=Duration-0.5) or (LastPosition>CurrentPosition) then //    if BASS_ChannelGetPosition(_chan[0], BASS_POS_BYTE)>=(BASS_ChannelGetLength(_chan[0], BASS_POS_BYTE)-20000) then
     begin
+      // Effekte im abgeschnittenen Rest der Datei noch ausführen
+      Run:=EffectRun;
+      if LastPosition>=Duration-10 then
+        ExecuteEffects(Duration);
+      if Run<>EffectRun then exit;
+
       StopAudioeffectPlayer(false); // stop AudioEffectPlayer without stopping running effects
+      exit;
     end;
 
     // Aktuelle Position abspeichern:
@@ -4151,257 +4213,344 @@ begin
   end;
 end;
 
-procedure Taudioeffektplayerform.ScanPeaks(decoder : HSTREAM);
-var
-  i,maxlength : integer;
-  maxvalL, minvalL,maxvalR,minvalR : smallint;
-  totalmaxL, totalminL, totalmaxR, totalminR : smallint;
-  killscan:boolean;
-  scrollbereich:integer;
+// Startet das Einlesen der Wellenform im Hintergrund. Ein noch laufender Scan bricht ab, sobald _decodechan wechselt.
+procedure Taudioeffektplayerform.StartScan;
 begin
   timerenabled:=false;
-  Bass_ChannelSetPosition(decoder,0, BASS_POS_BYTE);
-  EstimatedTime.Start;
+  scanpeakpercentage:=0;
+  ScanLock.Enter;
+  ScanFinished:=false; // evtl. noch nicht abgeholtes Ergebnis der vorherigen Datei verwerfen
+  ScanLock.Leave;
+  InterlockedIncrement(RunningScans);
+  TScanThread.create(_decodechan);
+end;
 
-//  scrollbereich:=trunc((4410));
-  scrollbereich:=BASS_ChannelGetLength(decoder, BASS_POS_BYTE) div ((maxzoom * waveform.Width)+1);
+// Läuft im TScanThread: greift nicht auf die angezeigten Daten zu, sondern legt das Ergebnis in ScanResult ab
+procedure Taudioeffektplayerform.ScanPeaks(decoder : HSTREAM);
+const
+  BufferSize = 65536; // Samples
+var
+  Buffer : array of smallint;
+  Data : TWaveformPeaks;
+  Info : BASS_CHANNELINFO;
+  Channels, Entries, Entry, Frames, Count, i : integer;
+  TotalFrames, Frame, Boundary, LengthInBytes : Int64;
+  maxvalL, minvalL, maxvalR, minvalR, L, R : smallint;
+  Sample : PSmallInt;
+  Read : DWORD;
 
-  maxlength := maxzoom * waveform.Width +1;
-  setlength(_wavebufL_max, maxlength);
-  setlength(_wavebufL_min, maxlength);
-  setlength(_wavebufR_max, maxlength);
-  setlength(_wavebufR_min, maxlength);
-  setlength(_wavebufTime, maxlength);
-  setlength(_wavedecodeb, scrollbereich);
-
-  totalmaxL:=0;
-  totalminL:=0;
-  totalmaxR:=0;
-  totalminR:=0;
-  wavposa:=1;
-  zoomvert:=1000;
-
-//  progressbar1.Visible:=true;
-  killscan:=false;
-
-  while not killscan do
+  procedure FinishEntry;
   begin
-    if Bass_ChannelGetPosition(decoder, BASS_POS_BYTE) < BASS_ChannelGetLength(decoder, BASS_POS_BYTE) then
+    Data.L_max[Entry] := maxvalL;
+    Data.L_min[Entry] := minvalL;
+    Data.R_max[Entry] := maxvalR;
+    Data.R_min[Entry] := minvalR;
+    inc(Entry);
+    Boundary := TotalFrames*Entry div Entries;
+    if Boundary > Frame then
     begin
+      // sonst ist die Datei so kurz, dass mehrere Einträge auf dasselbe Sample fallen
       maxvalL := 0;
       minvalL := 0;
       maxvalR := 0;
       minvalR := 0;
-      scanpeakpercentage:= trunc((Bass_ChannelGetPosition(decoder, BASS_POS_BYTE) / Bass_ChannelGetLength(decoder, BASS_POS_BYTE))*100);
-      Bass_ChannelGetData(decoder, _wavedecodeb, scrollbereich);
-      for i := 0 to (scrollbereich div 2) do
-      if i*2<length(_wavedecodeb) then
-      begin
-        if _wavedecodeb[i*2] > maxvalL then maxvalL := _wavedecodeb[i*2];
-        if _wavedecodeb[i*2] < minvalL then minvalL := _wavedecodeb[i*2];
-        if i>0 then
-        begin
-          if _wavedecodeb[i*2-1] > maxvalR then maxvalR := _wavedecodeb[i*2-1];
-          if _wavedecodeb[i*2-1] < minvalR then minvalR := _wavedecodeb[i*2-1];
-        end;
-      end;
-
-      if totalmaxL < maxvalL then totalmaxL := maxvalL;
-      if totalminL > minvalL then totalminL := minvalL;
-      if totalmaxR < maxvalR then totalmaxR := maxvalR;
-      if totalminR > minvalR then totalminR := minvalR;
-/////////////////
-/////////////////
-      if wavposa<length(_wavebufTime) then
-      begin
-         _wavebufTime[wavposa] := Bass_ChannelBytes2Seconds(decoder, Bass_ChannelGetPosition(decoder, BASS_POS_BYTE));
-         _wavebufL_max[wavposa] := maxvalL;
-         _wavebufL_min[wavposa] := minvalL;
-         _wavebufR_max[wavposa] := maxvalR;
-         _wavebufR_min[wavposa] := minvalR;
-      end;
-/////////////////
-      wavposa := wavposa + 1;
-    end;
-
-    if Bass_ChannelGetPosition(decoder, BASS_POS_BYTE) >= BASS_ChannelGetLength(decoder, BASS_POS_BYTE) then
-    begin
-      killscan:=true;
     end;
   end;
-  timerenabled:=true;
 
-  BASS_StreamFree(_decodechan);
-  _decodechan:=0;
-  dontscanforeffects:=false;
+begin
+  try
+    EstimatedTime.Start;
+    BASS_ChannelSetPosition(decoder, 0, BASS_POS_BYTE);
+
+    Entries := maxzoom * waveform.Width;
+    setlength(Data.L_max, Entries+1);
+    setlength(Data.L_min, Entries+1);
+    setlength(Data.R_max, Entries+1);
+    setlength(Data.R_min, Entries+1);
+    setlength(Data.Time, Entries+1);
+
+    Info.chans := 0;
+    LengthInBytes := BASS_ChannelGetLength(decoder, BASS_POS_BYTE);
+    if BASS_ChannelGetInfo(decoder, Info) and (Info.chans>0) and (Info.freq>0) and (LengthInBytes>0) then
+    begin
+      Channels := Info.chans;
+      TotalFrames := LengthInBytes div (Channels*sizeof(smallint));
+      for i:=0 to Entries do
+        Data.Time[i] := TotalFrames*i/Entries/Info.freq;
+
+      setlength(Buffer, (BufferSize div Channels)*Channels);
+      Frame := 0;
+      Entry := 1;
+      Boundary := TotalFrames div Entries;
+      maxvalL := 0;
+      minvalL := 0;
+      maxvalR := 0;
+      minvalR := 0;
+
+      while (Entry<=Entries) and (decoder=_decodechan) do
+      begin
+        Read := BASS_ChannelGetData(decoder, @Buffer[0], length(Buffer)*sizeof(smallint));
+        if (Read=DWORD(-1)) or (Read=0) then break; // Dateiende oder Lesefehler
+
+        Frames := integer(Read) div (Channels*sizeof(smallint));
+        Sample := @Buffer[0];
+        while (Frames>0) and (Entry<=Entries) do
+        begin
+          if Boundary<=Frame then
+            Count := 1
+          else if Boundary-Frame<Frames then
+            Count := Boundary-Frame
+          else
+            Count := Frames;
+
+          for i:=1 to Count do
+          begin
+            L := Sample^;
+            if Channels>1 then
+            begin
+              inc(Sample);
+              R := Sample^;
+              inc(Sample, Channels-1);
+            end else
+            begin
+              R := L;
+              inc(Sample);
+            end;
+            if L > maxvalL then maxvalL := L;
+            if L < minvalL then minvalL := L;
+            if R > maxvalR then maxvalR := R;
+            if R < minvalR then minvalR := R;
+          end;
+          Frame := Frame+Count;
+          Frames := Frames-Count;
+
+          while (Entry<=Entries) and (Frame>=Boundary) do
+            FinishEntry;
+        end;
+        scanpeakpercentage := Frame*100 div TotalFrames;
+      end;
+    end;
+
+    ScanLock.Enter;
+    try
+      if decoder=_decodechan then
+      begin
+        ScanResult := Data;
+        ScanFinished := true;
+        _decodechan := 0;
+      end;
+    finally
+      ScanLock.Leave;
+    end;
+    BASS_StreamFree(decoder);
+  finally
+    InterlockedDecrement(RunningScans);
+  end;
 end;
 
+// Übernimmt eine fertig eingelesene Wellenform in die Anzeige
+procedure Taudioeffektplayerform.TakeScanResult;
+begin
+  if not ScanFinished then exit;
+
+  ScanLock.Enter;
+  try
+    _wavebufL_max := ScanResult.L_max;
+    _wavebufL_min := ScanResult.L_min;
+    _wavebufR_max := ScanResult.R_max;
+    _wavebufR_min := ScanResult.R_min;
+    _wavebufTime := ScanResult.Time;
+    Finalize(ScanResult);
+    ScanFinished := false;
+  finally
+    ScanLock.Leave;
+  end;
+
+  if counta>=length(_wavebufTime) then
+    counta := 0;
+  zoomvert := 1000;
+  inc(WaveformVersion);
+  timerenabled := true;
+  dontscanforeffects := false;
+end;
+
+// Zeichnet Hintergrund und Wellenform. Das Ergebnis wird zwischengespeichert und nur dann neu
+// berechnet, wenn sich Ausschnitt, Zoom, Größe oder Darstellungsart geändert haben.
 procedure Taudioeffektplayerform.DrawSpectrum(_Buffer:TCanvas);
 var
-  i, j, ht,maxvalL,minvalL,maxvalR,minvalR,start,ende : integer;
-  position:single;
-begin
-  _Buffer.Pen.Style:=psClear;
-//  _Buffer.Brush.Color := clBlack;
-//  _Buffer.FillRect(_Buffer.ClipRect);
-  DrawGradientH(_Buffer, clBlack, clBlue, Rect(0, 0, waveform.width, trunc(waveform.Height / 11 * 1.5*waveformscaling)));
-  DrawGradientH(_Buffer, clBlue, clBlack, Rect(0, trunc(waveform.Height / 11 * 1.5*waveformscaling), waveform.Width, trunc(waveform.Height / 11 * 3*waveformscaling)));
-  _Buffer.Pen.Style:=psSolid;
-  ht := (waveform.Height div 11);
+  i, j, start, ende, last, ht, areaheight, center, centerL, centerR : integer;
+  position : single;
+  step, offset : double;
+  ColorUp, ColorDown : TColor;
+  peaks : array of TPeak;
+  Key : TWaveformKey;
+  C : TCanvas;
 
-  case Wavedarstellung.itemindex of
-  0: // statische Anzeige
+  procedure DrawPeaks(Color:TColor; Up:boolean);
+  var
+    i:integer;
   begin
-    // always seek for actual position
-    position:=Bass_ChannelBytes2Seconds(_chan[0],trunc(_bpp*_scroll / (maxzoom / _Scaling)));
-    if counta<length(_wavebufTime) then
-    begin
-      if _wavebufTime[counta]<position then
-        repeat
-          counta := counta + 1;
-        until (counta>=length(_wavebufTime)) or (_wavebufTime[counta] >= position);
-      if (counta>0) and (counta<length(_wavebufTime)) and (_wavebufTime[counta]>position) then
-        repeat
-          counta := counta - 1;
-        until (counta=0) or (_wavebufTime[counta] <= position);
-    end;
-
-    for i := 1 to waveform.width do
-    begin
-    maxvalL:=0;
-    minvalL:=0;
-    maxvalR:=0;
-    minvalR:=0;
-    start:=trunc((i+ counta)*maxzoom / _scaling);
-    ende:=(trunc((i+ counta)*maxzoom / _scaling+(maxzoom/_scaling)));
-    for j:=start to ende do
-    if (j>0) and (j<length(_wavebufL_max)) then
-    begin
-      if _wavebufL_max[j] > maxvalL then maxvalL := _wavebufL_max[j];
-      if _wavebufL_min[j] < minvalL then minvalL := _wavebufL_min[j];
-      if _wavebufR_max[j] > maxvalR then maxvalR := _wavebufR_max[j];
-      if _wavebufR_min[j] < minvalR then minvalR := _wavebufR_min[j];
-    end;
-
-    if not _stereowaveform then
-    begin
-    // Mono-Waveform zeichnen
-      if Wavedarstellungzweifarbig1.Checked then
-  	    _Buffer.Pen.Color := clRed
-      else
-        _Buffer.Pen.Color := clGradientInactiveCaption;
-      _Buffer.MoveTo(i, trunc(ht*1.5*waveformscaling));
-      _Buffer.LineTo(i, trunc(ht*1.5*waveformscaling) - (maxvalL div (zoomvert)));
-      if Wavedarstellungzweifarbig1.Checked then
-  	    _Buffer.Pen.Color := clLime
-      else
-        _Buffer.Pen.Color := clGradientInactiveCaption;
-      _Buffer.MoveTo(i, trunc(ht*1.5*waveformscaling));
-      _Buffer.LineTo(i, trunc(ht*1.5*waveformscaling) - (minvalL div (zoomvert)));
-    end else
-    begin
-    // Stereo-Waveform zeichnen
-      if Wavedarstellungzweifarbig1.Checked then
-  	    _Buffer.Pen.Color := clRed
-      else
-        _Buffer.Pen.Color := clGradientInactiveCaption;
-      _Buffer.MoveTo(i, trunc(ht*0.75*waveformscaling) );
-      _Buffer.LineTo(i, trunc(ht*0.75*waveformscaling) - (maxvalR div (zoomvert*2)));
-      _Buffer.MoveTo(i, trunc(ht*0.75*waveformscaling) );
-      _Buffer.LineTo(i, trunc(ht*0.75*waveformscaling) - (minvalR div (zoomvert*2)));
-
-      if Wavedarstellungzweifarbig1.Checked then
-  	    _Buffer.Pen.Color := clLime
-      else
-        _Buffer.Pen.Color := clGradientInactiveCaption;
-      _Buffer.MoveTo(i, trunc(ht*2.25*waveformscaling) );
-      _Buffer.LineTo(i, trunc(ht*2.25*waveformscaling) - (maxvalL div (zoomvert*2)));
-      _Buffer.MoveTo(i, trunc(ht*2.25*waveformscaling) );
-      _Buffer.LineTo(i, trunc(ht*2.25*waveformscaling)  - (minvalL div (zoomvert*2)));
-    end;
-    end;
-  end;
-  1: // Scrollende Anzeige
-  begin
-      position:=Bass_ChannelBytes2Seconds(_chan[0], Bass_ChannelGetPosition(_chan[0], BASS_POS_BYTE));
-      if moving = false then
-        scrollbar1.Position := Trunc(position);
-
-      // always seek for actual position
-      if counta<length(_wavebufTime) then
-      begin
-        if _wavebufTime[counta]<position then
-          repeat
-            counta := counta + 1;
-          until (counta>=length(_wavebufTime)) or (_wavebufTime[counta] >= position);
-        if (counta>0) and (counta<length(_wavebufTime)) and (_wavebufTime[counta]>position) then
-          repeat
-            counta := counta - 1;
-          until (counta=0) or (_wavebufTime[counta] <= position);
-      end;
-
-      // Waveform zeichnen
-      for i := 1 to waveform.width do
-      begin
-        maxvalL:=0;
-        minvalL:=0;
-        maxvalR:=0;
-        minvalR:=0;
-        start:=trunc(((i-waveform.width/2) + counta/(maxzoom/_scaling)) );
-        ende:=trunc(((i-waveform.width/2) + counta/(maxzoom/_scaling)) );
-        for j:=start to ende do
-        if (trunc(j*maxzoom/_scaling)>=0) and (trunc(j*maxzoom/_scaling)<length(_wavebufL_max)) then
+    C.Pen.Color := Color;
+    for i:=1 to length(peaks)-1 do
+      with peaks[i] do
+        if _stereowaveform then
         begin
-          if _wavebufL_max[trunc(j*maxzoom/_scaling)] > maxvalL then maxvalL := _wavebufL_max[trunc(j*maxzoom/_scaling)];
-          if _wavebufL_min[trunc(j*maxzoom/_scaling)] < minvalL then minvalL := _wavebufL_min[trunc(j*maxzoom/_scaling)];
-          if _wavebufR_max[trunc(j*maxzoom/_scaling)] > maxvalR then maxvalR := _wavebufR_max[trunc(j*maxzoom/_scaling)];
-          if _wavebufR_min[trunc(j*maxzoom/_scaling)] < minvalR then minvalR := _wavebufR_min[trunc(j*maxzoom/_scaling)];
-        end;
-
-        if not _stereowaveform then
-        begin
-          // Mono-Waveform
-          if Wavedarstellungzweifarbig1.Checked then
-      	    _Buffer.Pen.Color := clRed
-          else
-            _Buffer.Pen.Color := clGradientInactiveCaption;
-          _Buffer.MoveTo(i, trunc(ht*1.5*waveformscaling));
-          _Buffer.LineTo(i, trunc(ht*1.5*waveformscaling) - (maxvalL div (zoomvert)));
-
-          if Wavedarstellungzweifarbig1.Checked then
-      	    _Buffer.Pen.Color := clLime
-          else
-            _Buffer.Pen.Color := clGradientInactiveCaption;
-          _Buffer.MoveTo(i, trunc(ht*1.5*waveformscaling));
-          _Buffer.LineTo(i, trunc(ht*1.5*waveformscaling) - (minvalL div (zoomvert)));
+          if Up then
+          begin
+            C.MoveTo(i, centerR);
+            C.LineTo(i, centerR - (maxR div (zoomvert*2)));
+            C.MoveTo(i, centerR);
+            C.LineTo(i, centerR - (minR div (zoomvert*2)));
+          end else
+          begin
+            C.MoveTo(i, centerL);
+            C.LineTo(i, centerL - (maxL div (zoomvert*2)));
+            C.MoveTo(i, centerL);
+            C.LineTo(i, centerL - (minL div (zoomvert*2)));
+          end;
         end else
         begin
-          // Stereo-Waveform
-          if Wavedarstellungzweifarbig1.Checked then
-      	    _Buffer.Pen.Color := clRed
+          C.MoveTo(i, center);
+          if Up then
+            C.LineTo(i, center - (maxL div zoomvert))
           else
-            _Buffer.Pen.Color := clGradientInactiveCaption;
-          _Buffer.MoveTo(i, trunc(ht*0.75*waveformscaling));
-          _Buffer.LineTo(i, trunc(ht*0.75*waveformscaling) - (maxvalR div (zoomvert*2)));
-          _Buffer.MoveTo(i, trunc(ht*0.75*waveformscaling));
-          _Buffer.LineTo(i, trunc(ht*0.75*waveformscaling) - (minvalR div (zoomvert*2)));
-
-          if Wavedarstellungzweifarbig1.Checked then
-      	    _Buffer.Pen.Color := clLime
-          else
-            _Buffer.Pen.Color := clGradientInactiveCaption;
-          _Buffer.MoveTo(i, trunc(ht*2.25*waveformscaling));
-          _Buffer.LineTo(i, trunc(ht*2.25*waveformscaling) - (maxvalL div (zoomvert*2)));
-          _Buffer.MoveTo(i, trunc(ht*2.25*waveformscaling));
-          _Buffer.LineTo(i, trunc(ht*2.25*waveformscaling) - (minvalL div (zoomvert*2)));
+            C.LineTo(i, center - (minL div zoomvert));
         end;
-      end;
+  end;
 
-      _Buffer.Pen.Color := clBlack;
-      _Buffer.MoveTo(0, trunc(waveform.height div 11 * 1.5*waveformscaling));
-      _Buffer.LineTo(waveform.width-1, trunc(waveform.height div 11 * 1.5*waveformscaling));
+begin
+  last := length(_wavebufL_max)-1;
+
+  if Wavedarstellung.itemindex=1 then
+  begin
+    // Scrollende Anzeige
+    position:=CurrentPosition;
+    if moving = false then
+      scrollbar1.Position := Trunc(position);
+    SeekWaveformPosition(position);
   end;
+
+  FillChar(Key, sizeof(Key), 0);
+  Key.Version := WaveformVersion;
+  Key.Width := waveform.Width;
+  Key.Height := waveform.Height;
+  Key.Mode := Wavedarstellung.itemindex;
+  if Key.Mode=1 then
+    Key.Position := counta
+  else
+    Key.Position := _scroll;
+  Key.BytesPerPixel := _bpp;
+  Key.Scaling := _scaling;
+  Key.HeightScaling := waveformscaling;
+  Key.Zoom := zoomvert;
+  Key.Stereo := _stereowaveform;
+  Key.TwoColor := Wavedarstellungzweifarbig1.Checked;
+
+  ht := (waveform.Height div 11);
+  areaheight := trunc(waveform.Height / 11 * 3 * waveformscaling)+2;
+  if areaheight>waveform.Height then areaheight := waveform.Height;
+
+  if not CompareMem(@Key, @WaveformKey, sizeof(Key)) then
+  begin
+    WaveformKey := Key;
+    if (WaveformBitmap.Width<>waveform.Width) or (WaveformBitmap.Height<>areaheight) then
+    begin
+      WaveformBitmap.Width := waveform.Width;
+      WaveformBitmap.Height := areaheight;
+    end;
+    C := WaveformBitmap.Canvas;
+    C.Brush.Color := clBlack;
+    C.FillRect(Rect(0, 0, WaveformBitmap.Width, WaveformBitmap.Height));
+
+    DrawGradientH(C, clBlack, clBlue, Rect(0, 0, waveform.width, trunc(waveform.Height / 11 * 1.5*waveformscaling)));
+    DrawGradientH(C, clBlue, clBlack, Rect(0, trunc(waveform.Height / 11 * 1.5*waveformscaling), waveform.Width, trunc(waveform.Height / 11 * 3*waveformscaling)));
+    C.Pen.Style:=psSolid;
+
+    // Spitzenwerte für jede Pixelspalte ermitteln
+    setlength(peaks, waveform.Width+1);
+    if Key.Mode=0 then
+    begin
+      // statische Anzeige: gleiche Skala wie die Effektmarken (Bytes pro Pixel)
+      step := 0;
+      if BASS_ChannelGetLength(_chan[0], BASS_POS_BYTE)>0 then
+        step := (_bpp/1.0)*last/BASS_ChannelGetLength(_chan[0], BASS_POS_BYTE);
+      for i:=1 to length(peaks)-1 do
+      begin
+        offset := (i+(_scroll/1.0))*step;
+        if offset>last then break;
+        start := trunc(offset)+1;
+        ende := trunc(offset+step);
+        if ende<start then ende := start;
+        if ende>last then ende := last;
+        with peaks[i] do
+          for j:=start to ende do
+          begin
+            if _wavebufL_max[j] > maxL then maxL := _wavebufL_max[j];
+            if _wavebufL_min[j] < minL then minL := _wavebufL_min[j];
+            if _wavebufR_max[j] > maxR then maxR := _wavebufR_max[j];
+            if _wavebufR_min[j] < minR then minR := _wavebufR_min[j];
+          end;
+      end;
+    end else
+    begin
+      for i:=1 to length(peaks)-1 do
+      begin
+        start := trunc(((i-waveform.width/2) + counta/(maxzoom/_scaling)) );
+        j := trunc(start*maxzoom/_scaling);
+        if (j>=0) and (j<=last) then
+          with peaks[i] do
+          begin
+            if _wavebufL_max[j] > 0 then maxL := _wavebufL_max[j];
+            if _wavebufL_min[j] < 0 then minL := _wavebufL_min[j];
+            if _wavebufR_max[j] > 0 then maxR := _wavebufR_max[j];
+            if _wavebufR_min[j] < 0 then minR := _wavebufR_min[j];
+          end;
+      end;
+    end;
+
+    // Je Farbe nur einmal den Stift wechseln
+    center := trunc(ht*1.5*waveformscaling);
+    centerR := trunc(ht*0.75*waveformscaling);
+    centerL := trunc(ht*2.25*waveformscaling);
+    if Key.TwoColor then
+    begin
+      ColorUp := clRed;
+      ColorDown := clLime;
+    end else
+    begin
+      ColorUp := clGradientInactiveCaption;
+      ColorDown := clGradientInactiveCaption;
+    end;
+    DrawPeaks(ColorUp, true);
+    DrawPeaks(ColorDown, false);
+
+    if Key.Mode=1 then
+    begin
+      C.Pen.Color := clBlack;
+      C.MoveTo(0, center);
+      C.LineTo(waveform.width-1, center);
+    end;
   end;
+
+  BitBlt(_Buffer.Handle, 0, 0, WaveformBitmap.Width, WaveformBitmap.Height, WaveformBitmap.Canvas.Handle, 0, 0, SRCCOPY);
+  _Buffer.Pen.Style:=psSolid;
+end;
+
+// Stellt counta auf den Wellenformeintrag zur angegebenen Position
+procedure Taudioeffektplayerform.SeekWaveformPosition(position:single);
+begin
+  if length(_wavebufTime)=0 then exit;
+  if counta>=length(_wavebufTime) then
+    counta := length(_wavebufTime)-1;
+
+  if _wavebufTime[counta]<position then
+    repeat
+      counta := counta + 1;
+    until (counta>=length(_wavebufTime)) or (_wavebufTime[counta] >= position);
+  if (counta>0) and (counta<length(_wavebufTime)) and (_wavebufTime[counta]>position) then
+    repeat
+      counta := counta - 1;
+    until (counta=0) or (_wavebufTime[counta] <= position);
 end;
 
 procedure Taudioeffektplayerform.DrawTimeline(_Buffer:TCanvas);
@@ -4505,7 +4654,7 @@ begin
 
                   end else color:=clBlack;
 
-                  if _effektaudioeffektpassed[j][i]=true then color:=clLime;
+                  if (i<length(_effektaudioeffektpassed[j])) and _effektaudioeffektpassed[j][i] then color:=clLime;
                 end else
                 begin
                   color:=clBlack;//clGray;
@@ -4524,7 +4673,7 @@ begin
               begin
                 if activelayer[aktuelleslayer-1] then color:=clYellow else color:=clGray;
                 if i<length(_effektaudioeffektpassed[aktuelleslayer]) then
-                  if _effektaudioeffektpassed[aktuelleslayer][i]=true then color:=clLime;
+                  if (i<length(_effektaudioeffektpassed[aktuelleslayer])) and _effektaudioeffektpassed[aktuelleslayer][i] then color:=clLime;
               end else
               begin
                 color:=clGray;
@@ -4595,7 +4744,7 @@ begin
                     color:=clGray;
                   end;
 
-                  if _effektaudioeffektpassed[j][i]=true then
+                  if (i<length(_effektaudioeffektpassed[j])) and _effektaudioeffektpassed[j][i] then
                     color:=clLime;
                 end else
                 begin
@@ -4615,7 +4764,7 @@ begin
             if effekteein.Checked then
             begin
               if activelayer[aktuelleslayer-1] then color:=clYellow else color:=clGray;
-              if _effektaudioeffektpassed[aktuelleslayer][i]=true then color:=clLime;
+              if (i<length(_effektaudioeffektpassed[aktuelleslayer])) and _effektaudioeffektpassed[aktuelleslayer][i] then color:=clLime;
             end else
             begin
               color:=clGray;
@@ -4694,6 +4843,21 @@ var
   str, h,min,s,ms :string;
   EndOfRectangle:integer;
 begin
+  EndOfRectangle:=x;
+  if Effektlength>-1 then
+  begin
+    EndOfRectangle:=x+(BASS_CHANNELSECONDS2BYTES(_chan[0],(Effektlength/1000)) div _bpp);
+    if ((x<=LastEndOfRectangle) and (x>LastStartOfRectangle)) or ((EndOfRectangle>=LastEndOfRectangle) and (EndOfRectangle<LastStartOfRectangle)) then //(EndOfRectangle<=LastEndOfRectangle) then
+      LastRow:=LastRow+1
+    else
+      LastRow:=0;
+    LastStartOfRectangle:=x;
+    LastEndOfRectangle:=EndOfRectangle;
+  end;
+
+  // Außerhalb des sichtbaren Bereichs nichts zeichnen (Beschriftung steht bis zu 250 Pixel rechts neben der Marke)
+  if (x>waveform.Width+30) or ((x<-250) and (EndOfRectangle<0)) then exit;
+
   _Buffer.Pen.Color := cl;
   _Buffer.MoveTo(x, (linestart+1));
   _Buffer.LineTo(x, lineend);
@@ -4704,12 +4868,6 @@ begin
 
   if Effektlength>-1 then
   begin
-    EndOfRectangle:=x+(BASS_CHANNELSECONDS2BYTES(_chan[0],(Effektlength/1000)) div _bpp);
-    if ((x<=LastEndOfRectangle) and (x>LastStartOfRectangle)) or ((EndOfRectangle>=LastEndOfRectangle) and (EndOfRectangle<LastStartOfRectangle)) then //(EndOfRectangle<=LastEndOfRectangle) then
-      LastRow:=LastRow+1
-    else
-      LastRow:=0;
-
     if _audioeffektlayer>0 then
     begin
       _Buffer.Rectangle(x,trunc((linestart+1+LastRow*8)), EndOfRectangle,trunc((linestart+8+LastRow*8)));
@@ -4722,9 +4880,6 @@ begin
     begin
       _Buffer.Rectangle(x,trunc((linestart+1+LastRow*2)), EndOfRectangle,trunc((linestart+3+LastRow*2)));
     end;
-
-    LastStartOfRectangle:=x;
-    LastEndOfRectangle:=EndOfRectangle;
   end;
 
   if (trunc(_scaling)>2) or IgnoreScaleAndLayerDrawing then
@@ -4847,11 +5002,15 @@ procedure Taudioeffektplayerform.StopAudioeffectPlayer(StopRunningScenes:boolean
 var
   i,j:integer;
 begin
+  GetAudioeffektTimer.Enabled:=false;
+  inc(EffectRun);
+
   for j:=1 to maxaudioeffektlayers do
 	begin
-    for i:=0 to maxaudioeffekte[j]-1 do
+    for i:=0 to length(mainform.Effektaudiodatei_record.layer[j].effekt)-1 do
     begin
-     	_effektaudioeffektpassed[j][i]:=false;
+      if i<length(_effektaudioeffektpassed[j]) then
+        _effektaudioeffektpassed[j][i]:=false;
       if (StopRunningScenes and mainform.Effektaudiodatei_record.layer[j].effekt[i].UseIDScene) then
         mainform.StopSceneWithoutRecord(mainform.Effektaudiodatei_record.layer[j].effekt[i].ID);
     end;
@@ -4896,7 +5055,7 @@ begin
   BASS_ChannelSetPosition(_chan[1],BASS_ChannelSeconds2Bytes(_chan[0], 0), BASS_POS_BYTE);
   BASS_ChannelSetPosition(_chan[2],BASS_ChannelSeconds2Bytes(_chan[0], 0), BASS_POS_BYTE);
   BASS_ChannelSetPosition(_chan[3],BASS_ChannelSeconds2Bytes(_chan[0], 0), BASS_POS_BYTE);
-  LastPosition:=BASS_ChannelBytes2Seconds(_chan[0],BASS_ChannelGetPosition(_chan[0], BASS_POS_BYTE));
+  PositionChanged;
 
   PlayEffektaudio.Enabled:=true;
   PauseEffektaudio.Enabled:=false;
@@ -5054,7 +5213,7 @@ begin
 
   if _audioeffektlayer>0 then
   begin
-    for i:=0 to length(active)-1 do
+    for i:=0 to length(active)-2 do
       if active[i+1] then
         if Button=mbLeft then
           mainform.Effektaudiodatei_record.layer[_audioeffektlayer].effekt[i].audioeffektposition:=mainform.Effektaudiodatei_record.layer[_audioeffektlayer].effekt[i].audioeffektposition-(100/1000)
@@ -5078,7 +5237,7 @@ begin
 
   if _audioeffektlayer>0 then
   begin
-    for i:=0 to length(active)-1 do
+    for i:=0 to length(active)-2 do
       if active[i+1] then
         if Button=mbLeft then
           mainform.Effektaudiodatei_record.layer[_audioeffektlayer].effekt[i].audioeffektposition:=mainform.Effektaudiodatei_record.layer[_audioeffektlayer].effekt[i].audioeffektposition+(100/1000)
@@ -5105,7 +5264,7 @@ begin
 	  j:=maxaudioeffekte[_audioeffektlayer]-1;
 	  // Effektarrays um 1 erhöhen
 	  setlength(mainform.Effektaudiodatei_record.layer[_audioeffektlayer].effekt,length(mainform.Effektaudiodatei_record.layer[_audioeffektlayer].effekt)+1);
-	  setlength(_effektaudioeffektpassed[_audioeffektlayer],length(_effektaudioeffektpassed[_audioeffektlayer])+1);
+	  setlength(_effektaudioeffektpassed[_audioeffektlayer],length(mainform.Effektaudiodatei_record.layer[_audioeffektlayer].effekt));
 	  maxaudioeffekte[_audioeffektlayer]:=maxaudioeffekte[_audioeffektlayer]+1;
 	 	j:=j+1;
 
@@ -5132,7 +5291,7 @@ begin
           end;
           if vorhanden=-1 then
           begin
-            setlength(mainform.Effektaudiodatei_record.layer[_audioeffektlayer].effekt[j].Devices,length(mainform.Effektaudiodatei_record.layer[_audioeffektlayer].effekt[l].Devices)+1);
+            setlength(mainform.Effektaudiodatei_record.layer[_audioeffektlayer].effekt[j].Devices,length(mainform.Effektaudiodatei_record.layer[_audioeffektlayer].effekt[j].Devices)+1);
             vorhanden:=length(mainform.Effektaudiodatei_record.layer[_audioeffektlayer].effekt[j].Devices)-1;
             setlength(mainform.Effektaudiodatei_record.layer[_audioeffektlayer].effekt[j].Devices[vorhanden].ChanActive,mainform.devices[i].MaxChan);
             setlength(mainform.Effektaudiodatei_record.layer[_audioeffektlayer].effekt[j].Devices[vorhanden].ChanValue,mainform.devices[i].MaxChan);
@@ -5180,7 +5339,7 @@ begin
 
 		// Effektarrays um 1 erhöhen
 		setlength(mainform.Effektaudiodatei_record.layer[_audioeffektlayer].effekt,length(mainform.Effektaudiodatei_record.layer[_audioeffektlayer].effekt)+1);
-		setlength(_effektaudioeffektpassed[_audioeffektlayer],length(_effektaudioeffektpassed[_audioeffektlayer])+1);
+		setlength(_effektaudioeffektpassed[_audioeffektlayer],length(mainform.Effektaudiodatei_record.layer[_audioeffektlayer].effekt));
 		maxaudioeffekte[_audioeffektlayer]:=maxaudioeffekte[_audioeffektlayer]+1;
 		j:=j+1;
 
@@ -5212,7 +5371,7 @@ begin
 
 		// Effektarrays um 1 erhöhen
 		setlength(mainform.Effektaudiodatei_record.layer[Layer].effekt,length(mainform.Effektaudiodatei_record.layer[Layer].effekt)+1);
-		setlength(_effektaudioeffektpassed[Layer],length(_effektaudioeffektpassed[Layer])+1);
+		setlength(_effektaudioeffektpassed[Layer],length(mainform.Effektaudiodatei_record.layer[Layer].effekt));
 		maxaudioeffekte[Layer]:=maxaudioeffekte[Layer]+1;
 		j:=j+1;
 
@@ -5342,10 +5501,12 @@ begin
       BASS_ChannelSetPosition(_chan[1],BASS_ChannelSeconds2Bytes(_chan[1],position), BASS_POS_BYTE);
       BASS_ChannelSetPosition(_chan[2],BASS_ChannelSeconds2Bytes(_chan[2],position), BASS_POS_BYTE);
       BASS_ChannelSetPosition(_chan[3],BASS_ChannelSeconds2Bytes(_chan[3],position), BASS_POS_BYTE);
-      LastPosition:=BASS_ChannelBytes2Seconds(_chan[0],BASS_ChannelGetPosition(_chan[0], BASS_POS_BYTE));
+      PositionChanged;
       audioeffektscrollbar.Position:=BASS_ChannelSeconds2Bytes(_chan[0],position) div abs(_scrollbpp);
 
-      PlayEffectScene(_audioeffektlayer, effektliste.Selection.Top-1, false);
+      // Während der Wiedergabe startet ihn bereits die Effektsuche
+      if not ((BASS_ChannelIsActive(_chan[0])=BASS_ACTIVE_PLAYING) and effekteein.Checked and activelayer[_audioeffektlayer-1]) then
+        PlayEffectScene(_audioeffektlayer, effektliste.Selection.Top-1, false);
     end;
   end else
   begin
@@ -5372,9 +5533,10 @@ begin
     begin
       BASS_ChannelSetPosition(_chan[0],0, BASS_POS_BYTE);
       for j:=1 to maxaudioeffektlayers do
-        for i:=0 to maxaudioeffekte[j]-1 do
+        for i:=0 to length(mainform.Effektaudiodatei_record.layer[j].effekt)-1 do
         begin
-          _effektaudioeffektpassed[j][i]:=false;
+          if i<length(_effektaudioeffektpassed[j]) then
+            _effektaudioeffektpassed[j][i]:=false;
           if mainform.Effektaudiodatei_record.layer[j].effekt[i].UseIDScene then
             mainform.StopSceneWithoutRecord(mainform.Effektaudiodatei_record.layer[j].effekt[i].ID);
         end;
@@ -5385,7 +5547,8 @@ begin
     vk_add: waveform_zoominClick(nil);
     vk_subtract: waveform_zoomoutClick(nil);
   end;
-  LastPosition:=BASS_ChannelBytes2Seconds(_chan[0],BASS_ChannelGetPosition(_chan[0], BASS_POS_BYTE));
+  if (Key=vk_home) or (Key=vk_prior) or (Key=vk_next) then
+    PositionChanged;
   effektliste.SetFocus;
 end;
 
@@ -5568,34 +5731,34 @@ begin
   mainform.Effektaudiodatei_record.layer[DestinationLayer].effekt[Destination].audioeffektposition:=mainform.Effektaudiodatei_record.layer[SourceLayer].effekt[Source].audioeffektposition;
 end;
 
+// Sortiert die Effekte eines Layers nach Position. Die Einträge (samt "Abgespielt"-Markierung) werden als
+// Speicherblöcke verschoben. Bereits sortierte Listen kosten dadurch nur einen Durchlauf.
 procedure Taudioeffektplayerform.EffektSort(iLo, iHi, Layer: Integer);
 var
-  Lo, Hi: Integer;
-  Pivot:Single;
+  i,k: Integer;
+  Temp: array[0..sizeof(TEffekt)-1] of byte;
+  Passed, HasPassed: boolean;
 begin
-  Lo := iLo;
-  Hi := iHi;
-  Pivot := mainform.Effektaudiodatei_record.layer[Layer].effekt[(Lo + Hi) div 2].audioeffektposition;
-  repeat
-    while mainform.Effektaudiodatei_record.layer[Layer].effekt[Lo].audioeffektposition < Pivot do Inc(Lo) ;
-    while mainform.Effektaudiodatei_record.layer[Layer].effekt[Hi].audioeffektposition > Pivot do Dec(Hi) ;
-    if Lo <= Hi then
+  HasPassed:=iHi<length(_effektaudioeffektpassed[Layer]);
+  with mainform.Effektaudiodatei_record.layer[Layer] do
+    for i:=iLo+1 to iHi do
     begin
-
-      // in folgenden drei Zeilen Arrayinhalte kopieren
-      setlength(mainform.Effektaudiodatei_record.layer[Layer].effekt,length(mainform.Effektaudiodatei_record.layer[Layer].effekt)+1);
-      CopyEffekt(Lo,length(mainform.Effektaudiodatei_record.layer[Layer].effekt)-1,Layer,Layer);
-//      T := A[Lo];
-      CopyEffekt(Hi,Lo,Layer,Layer);
-//      A[Hi] := T;
-      CopyEffekt(length(mainform.Effektaudiodatei_record.layer[Layer].effekt)-1,Hi,Layer,Layer);
-      setlength(mainform.Effektaudiodatei_record.layer[Layer].effekt,length(mainform.Effektaudiodatei_record.layer[Layer].effekt)-1);
-      Inc(Lo) ;
-      Dec(Hi) ;
+      k:=i;
+      while (k>iLo) and (effekt[k-1].audioeffektposition>effekt[i].audioeffektposition) do
+        dec(k);
+      if k<i then
+      begin
+        Move(effekt[i], Temp, sizeof(TEffekt));
+        Move(effekt[k], effekt[k+1], (i-k)*sizeof(TEffekt));
+        Move(Temp, effekt[k], sizeof(TEffekt));
+        if HasPassed then
+        begin
+          Passed:=_effektaudioeffektpassed[Layer][i];
+          Move(_effektaudioeffektpassed[Layer][k], _effektaudioeffektpassed[Layer][k+1], i-k);
+          _effektaudioeffektpassed[Layer][k]:=Passed;
+        end;
+      end;
     end;
-  until Lo > Hi;
-  if Hi > iLo then EffektSort(iLo, Hi, Layer);
-  if Lo < iHi then EffektSort(Lo, iHi, Layer);
 end;
 
 procedure Taudioeffektplayerform.seteffecttoactualpositionbtnClick(Sender: TObject);
@@ -5778,7 +5941,7 @@ procedure Taudioeffektplayerform.ScrollBar1Scroll(Sender: TObject;
 begin
   moving:=true;
   Bass_ChannelSetPosition(_chan[0], Bass_ChannelSeconds2Bytes(_chan[0], Scrollbar1.position), BASS_POS_BYTE);
-  LastPosition:=BASS_ChannelBytes2Seconds(_chan[0],BASS_ChannelGetPosition(_chan[0], BASS_POS_BYTE));
+  PositionChanged;
 end;
 
 procedure Taudioeffektplayerform.WavedarstellungChange(Sender: TObject);
@@ -5827,7 +5990,7 @@ begin
     moving:=true;
     Scrollbar1.Position:=Scrollbar1.Position-1;
     Bass_ChannelSetPosition(_chan[0], Bass_ChannelSeconds2Bytes(_chan[0], Scrollbar1.position), BASS_POS_BYTE);
-    LastPosition:=BASS_ChannelBytes2Seconds(_chan[0],BASS_ChannelGetPosition(_chan[0], BASS_POS_BYTE));
+    PositionChanged;
     moving:=false;
   end;
 end;
@@ -5840,7 +6003,7 @@ begin
     moving:=true;
     Scrollbar1.Position:=Scrollbar1.Position+1;
     Bass_ChannelSetPosition(_chan[0], Bass_ChannelSeconds2Bytes(_chan[0], Scrollbar1.position), BASS_POS_BYTE);
-    LastPosition:=BASS_ChannelBytes2Seconds(_chan[0],BASS_ChannelGetPosition(_chan[0], BASS_POS_BYTE));
+    PositionChanged;
     moving:=false;
   end;
 end;
@@ -5848,7 +6011,10 @@ end;
 procedure Taudioeffektplayerform.TrackBar1Change(Sender: TObject);
 begin
   if Trackbar1.Position>0 then
+  begin
     zoomvert:=round(Trackbar1.Position*(1/waveformscaling));
+    if zoomvert<1 then zoomvert:=1; // wird als Teiler verwendet
+  end;
 end;
 
 procedure Taudioeffektplayerform.astenkrzel1Click(Sender: TObject);
@@ -5867,6 +6033,8 @@ end;
 
 procedure Taudioeffektplayerform.RescanAudiofile;
 begin
+  if _chan[0]=0 then exit;
+
   Trackbar1.Height:=trunc(waveform.Height / 11 * 3);
 
   _scrollbpp:=BASS_ChannelGetLength(_chan[0], BASS_POS_BYTE) div (waveform.Width*8);
@@ -5881,8 +6049,12 @@ begin
 }
 
   Scrollbar1.Max:=trunc(BASS_ChannelBytes2Seconds(_chan[0],BASS_ChannelGetLength(_chan[0], BASS_POS_BYTE)));
-  TScanThread.create(_decodechan);
-
+  // Der Stream des letzten Scans wurde bereits freigegeben
+  ScanLock.Enter;
+  _decodechan := BASS_StreamCreateFile(false, PChar(effektaudioeffektefilename), 0, 0, BASS_STREAM_DECODE OR BASS_MP3_SETPOS);
+  ScanLock.Leave;
+  if _decodechan<>0 then
+    StartScan;
 
 {
   waveform_scrollbar.Max:=waveform.Width;
@@ -5920,7 +6092,7 @@ begin
   if not mainform.UserAccessGranted(1) then exit;
 
   setlength(mainform.Effektaudiodatei_record.layer[_audioeffektlayer].effekt,length(mainform.Effektaudiodatei_record.layer[_audioeffektlayer].effekt)+1);
-  setlength(_effektaudioeffektpassed[_audioeffektlayer],length(_effektaudioeffektpassed[_audioeffektlayer])+1);
+  setlength(_effektaudioeffektpassed[_audioeffektlayer],length(mainform.Effektaudiodatei_record.layer[_audioeffektlayer].effekt));
   maxaudioeffekte[_audioeffektlayer]:=maxaudioeffekte[_audioeffektlayer]+1;
 
   CopyEffekt(Effektliste.Row-1,length(mainform.Effektaudiodatei_record.layer[_audioeffektlayer].effekt)-1,_audioeffektlayer,_audioeffektlayer);
@@ -5998,7 +6170,7 @@ begin
 
       // Effektarrays um 1 erhöhen
       setlength(mainform.Effektaudiodatei_record.layer[_audioeffektlayer].effekt,length(mainform.Effektaudiodatei_record.layer[_audioeffektlayer].effekt)+1);
-      setlength(_effektaudioeffektpassed[_audioeffektlayer],length(_effektaudioeffektpassed[_audioeffektlayer])+1);
+      setlength(_effektaudioeffektpassed[_audioeffektlayer],length(mainform.Effektaudiodatei_record.layer[_audioeffektlayer].effekt));
       maxaudioeffekte[_audioeffektlayer]:=maxaudioeffekte[_audioeffektlayer]+1;
     	j:=j+1;
 
@@ -6074,7 +6246,7 @@ begin
 
       // Effektarrays um 1 erhöhen
       setlength(mainform.Effektaudiodatei_record.layer[_audioeffektlayer].effekt,length(mainform.Effektaudiodatei_record.layer[_audioeffektlayer].effekt)+1);
-      setlength(_effektaudioeffektpassed[_audioeffektlayer],length(_effektaudioeffektpassed[_audioeffektlayer])+1);
+      setlength(_effektaudioeffektpassed[_audioeffektlayer],length(mainform.Effektaudiodatei_record.layer[_audioeffektlayer].effekt));
       maxaudioeffekte[_audioeffektlayer]:=maxaudioeffekte[_audioeffektlayer]+1;
     	j:=j+1;
 
@@ -6127,7 +6299,7 @@ begin
 
       // Effektarrays um 1 erhöhen
       setlength(mainform.Effektaudiodatei_record.layer[_audioeffektlayer].effekt,length(mainform.Effektaudiodatei_record.layer[_audioeffektlayer].effekt)+1);
-      setlength(_effektaudioeffektpassed[_audioeffektlayer],length(_effektaudioeffektpassed[_audioeffektlayer])+1);
+      setlength(_effektaudioeffektpassed[_audioeffektlayer],length(mainform.Effektaudiodatei_record.layer[_audioeffektlayer].effekt));
       maxaudioeffekte[_audioeffektlayer]:=maxaudioeffekte[_audioeffektlayer]+1;
     	j:=j+1;
 
@@ -6194,7 +6366,7 @@ var
 begin
   if not mainform.UserAccessGranted(1) then exit;
 
-  effektnachlaufzeit:=strtoint(InputBox(_('Nachlaufzeit bei Effekterkennung'),_('Bitte geben Sie eine Zeit in Millisekunden an, in der hinter der Positionsmarke nach nicht abgespielten Effekten gesucht werden soll (Standard: 100ms):'),inttostr(effektnachlaufzeit)));
+  effektnachlaufzeit:=strtointdef(InputBox(_('Nachlaufzeit bei Effekterkennung'),_('Bitte geben Sie eine Zeit in Millisekunden an, in der hinter der Positionsmarke nach nicht abgespielten Effekten gesucht werden soll (Standard: 100ms):'),inttostr(effektnachlaufzeit)), effektnachlaufzeit);
 
   if effektnachlaufzeit<0 then
     effektnachlaufzeit:=0;
@@ -6233,7 +6405,7 @@ var
 begin
   if not mainform.UserAccessGranted(1) then exit;
 
-  effektvorlaufzeit:=strtoint(InputBox(_('Vorlaufzeit bei Effekterkennung'),_('Bitte geben Sie eine Zeit in Millisekunden an, in der vor der Positionsmarke nach nicht abgespielten Effekten gesucht werden soll (Standard: 10ms):'),inttostr(effektvorlaufzeit)));
+  effektvorlaufzeit:=strtointdef(InputBox(_('Vorlaufzeit bei Effekterkennung'),_('Bitte geben Sie eine Zeit in Millisekunden an, in der vor der Positionsmarke nach nicht abgespielten Effekten gesucht werden soll (Standard: 10ms):'),inttostr(effektvorlaufzeit)), effektvorlaufzeit);
 
   if effektvorlaufzeit<0 then
     effektvorlaufzeit:=0;
@@ -6286,12 +6458,15 @@ end;
 
 procedure Taudioeffektplayerform.LoadAllEffectsBeforeNow;
 var
-  i,j:integer;
-  position:Single;
+  i,j,Count,Pass:integer;
+  limit:double;
   wasfreezed:boolean;
   alterkanalwert: array[1..chan] of byte;
+  List:TEffectRefs;
+  IsEffect:array of boolean;
+  EffectType:string;
 begin
-  position:=BASS_ChannelBytes2Seconds(audioeffektplayerform._chan[0],BASS_ChannelGetPosition(audioeffektplayerform._chan[0], BASS_POS_BYTE));
+  limit:=CurrentPosition+(effektvorlaufzeit/1000);
 
   for i:=1 to mainform.Lastchan do
   begin
@@ -6302,62 +6477,40 @@ begin
   // Ausgabe einfrieren
   wasfreezed:=mainform.IsFreezeMode;
   mainform.IsFreezeMode:=true;
-
-  // Alle laufenden Effekte, die mit der Audioeffektdatei zu tun haben abbrechen
-  for j:=1 to maxaudioeffektlayers do
-	begin
-    for i:=0 to maxaudioeffekte[j]-1 do
+  try
+    // Alle laufenden Effekte, die mit der Audioeffektdatei zu tun haben abbrechen
+    for j:=1 to maxaudioeffektlayers do
     begin
-     	_effektaudioeffektpassed[j][i]:=false;
-      if mainform.Effektaudiodatei_record.layer[j].effekt[i].UseIDScene then
-        mainform.StopSceneWithoutRecord(mainform.Effektaudiodatei_record.layer[j].effekt[i].ID);
-    end;
-  end;
-
-  // alle Effekte bis zur aktuellen Position abspielen
-  for j:=1 to maxaudioeffektlayers do
-  begin
-    if activelayer[j-1] then
-    begin
-     	if maxaudioeffekte[j]>0 then
+      for i:=0 to length(mainform.Effektaudiodatei_record.layer[j].effekt)-1 do
       begin
-        for i:=0 to maxaudioeffekte[j]-1 do
-  	    begin
-          if (mainform.Effektaudiodatei_record.layer[j].effekt[i].audioeffektposition<=(position+(effektvorlaufzeit/1000))) then
-		      begin
-            if mainform.GetSceneInfo2(mainform.Effektaudiodatei_record.layer[j].effekt[i].ID,'type')=_('Effekt') then
-              PlayEffectScene(j, i, true);
-          end;
-        end;
+        if i<length(_effektaudioeffektpassed[j]) then
+          _effektaudioeffektpassed[j][i]:=false;
+        if mainform.Effektaudiodatei_record.layer[j].effekt[i].UseIDScene then
+          mainform.StopSceneWithoutRecord(mainform.Effektaudiodatei_record.layer[j].effekt[i].ID);
       end;
     end;
-  end;
 
-  // alle Szenen bis zur aktuellen Position abspielen
-  for j:=1 to maxaudioeffektlayers do
-  begin
-    if activelayer[j-1] then
-    begin
-     	if maxaudioeffekte[j]>0 then
-      begin
-        for i:=0 to maxaudioeffekte[j]-1 do
-  	    begin
-         	_effektaudioeffektpassed[j][i]:=false;
+    // Wie bei der Wiedergabe in zeitlicher Reihenfolge, jedoch zuerst alle Effekte und danach alle Szenen
+    Count:=CollectEffects(-MaxInt, limit, List);
+    EffectType:=_('Effekt');
+    setlength(IsEffect, Count);
+    for i:=0 to Count-1 do
+      with mainform.Effektaudiodatei_record.layer[List[i].Layer].effekt[List[i].Index] do
+        IsEffect[i]:=UseIDScene and (mainform.GetSceneInfo2(ID,'type')=EffectType);
 
-          if (mainform.Effektaudiodatei_record.layer[j].effekt[i].audioeffektposition<=(position+(effektvorlaufzeit/1000))) then
-		      begin
-          	_effektaudioeffektpassed[j][i]:=true;
-
-            if mainform.GetSceneInfo2(mainform.Effektaudiodatei_record.layer[j].effekt[i].ID,'type')<>_('Effekt') then
-              PlayEffectScene(j, i, true);
-          end;
+    for Pass:=0 to 1 do
+      for i:=0 to Count-1 do
+        if IsEffect[i]=(Pass=0) then
+        begin
+          if List[i].Index>=length(mainform.Effektaudiodatei_record.layer[List[i].Layer].effekt) then continue;
+          MarkEffectPassed(List[i].Layer, List[i].Index);
+          PlayEffectScene(List[i].Layer, List[i].Index, true);
         end;
-      end;
-    end;
+    EffectsDoneUntil:=limit;
+  finally
+    // Ausgabe auftauen
+    mainform.IsFreezeMode:=wasfreezed;
   end;
-
-  // Ausgabe auftauen
-  mainform.IsFreezeMode:=wasfreezed;
 
   // alle Kanäle ausgeben
   for i:=1 to mainform.lastchan do
@@ -6421,12 +6574,12 @@ begin
           if (lowercase(mainform.devices[PositionInDeviceArray].kanaltyp[l])='pan') and (mainform.Effektaudiodatei_record.layer[Layer].effekt[Effect].Devices[k].ChanActive[l]) then
           begin
             pan:=true;
-            panchan:=k;
+            panchan:=l;
           end;
           if (lowercase(mainform.devices[PositionInDeviceArray].kanaltyp[l])='tilt') and (mainform.Effektaudiodatei_record.layer[Layer].effekt[Effect].Devices[k].ChanActive[l]) then
           begin
             tilt:=true;
-            tiltchan:=k;
+            tiltchan:=l;
           end;
         end;
 
@@ -7045,7 +7198,19 @@ begin
 end;
 
 procedure Taudioeffektplayerform.FormDestroy(Sender: TObject);
+var
+  i:integer;
 begin
+  GetAudioeffektTimer.Enabled:=false;
+  // laufenden Scan abbrechen und abwarten
+  _decodechan:=0;
+  i:=0;
+  while (RunningScans>0) and (i<200) do
+  begin
+    sleep(10);
+    inc(i);
+  end;
+
   BASS_FX_BPM_Free(_chan[0]);
   BASS_ChannelStop(_chan[0]);
   BASS_ChannelStop(_chan[1]);
@@ -7061,6 +7226,8 @@ begin
   _chan[3]:=0;
   BASS_Free;
   _Buffer.Free;
+  WaveformBitmap.Free;
+  ScanLock.Free;
 end;
 
 procedure Taudioeffektplayerform.CheckBPMTimerTimer(Sender: TObject);
@@ -7089,69 +7256,205 @@ begin
   end;
 end;
 
-procedure Taudioeffektplayerform.GetAudioeffektTimerTimer(Sender: TObject);
+// Aktuelle Wiedergabeposition in Sekunden
+function Taudioeffektplayerform.CurrentPosition:double;
+begin
+  Result:=BASS_ChannelBytes2Seconds(_chan[0],BASS_ChannelGetPosition(_chan[0], BASS_POS_BYTE));
+end;
+
+// Nach jedem Sprung der Wiedergabeposition aufrufen. Die Effektsuche beginnt ab hier neu,
+// Effekte innerhalb der Nachlaufzeit vor der neuen Position werden noch ausgeführt.
+procedure Taudioeffektplayerform.PositionChanged(Dragging:boolean);
 var
   i,j:integer;
-  position:Single;
+begin
+  LastPosition:=CurrentPosition;
+  LastScanPosition:=LastPosition;
+  if Dragging and (EffectsDoneUntil>=LastPosition-(effektnachlaufzeit/1000)) then
+  begin
+    // Ziehen mit der Maus: Effekte nicht bei jeder Mausbewegung erneut ausführen, sondern erst,
+    // wenn die Position deutlich zurückbewegt wurde
+    if EffectsDoneUntil>LastPosition+((effektvorlaufzeit+effektnachlaufzeit)/1000) then
+      EffectsDoneUntil:=LastPosition+(effektvorlaufzeit/1000);
+  end else
+    EffectsDoneUntil:=LastPosition-(effektnachlaufzeit/1000);
+
+  for j:=1 to maxaudioeffektlayers do
+    with mainform.Effektaudiodatei_record.layer[j] do
+      for i:=0 to length(effekt)-1 do
+        if (i<length(_effektaudioeffektpassed[j])) and (effekt[i].audioeffektposition>EffectsDoneUntil) then
+          _effektaudioeffektpassed[j][i]:=false;
+end;
+
+// Liefert alle Effekte der aktiven Layer im Bereich (AFrom;ATo] in zeitlicher Reihenfolge
+function Taudioeffektplayerform.CollectEffects(AFrom, ATo:double; var List:TEffectRefs):integer;
+
+  function Before(const A,B:TEffectRef):boolean;
+  begin
+    if A.Position<>B.Position then
+      Result:=A.Position<B.Position
+    else if A.Layer<>B.Layer then
+      Result:=A.Layer<B.Layer
+    else
+      Result:=A.Index>B.Index; // bei gleichem Zeitpunkt wie bisher den letzten Effekt zuerst
+  end;
+
+  procedure Sort(iLo,iHi:integer);
+  var
+    Lo,Hi:integer;
+    Pivot,T:TEffectRef;
+  begin
+    Lo:=iLo;
+    Hi:=iHi;
+    Pivot:=List[(Lo+Hi) div 2];
+    repeat
+      while Before(List[Lo], Pivot) do inc(Lo);
+      while Before(Pivot, List[Hi]) do dec(Hi);
+      if Lo<=Hi then
+      begin
+        T:=List[Lo];
+        List[Lo]:=List[Hi];
+        List[Hi]:=T;
+        inc(Lo);
+        dec(Hi);
+      end;
+    until Lo>Hi;
+    if Hi>iLo then Sort(iLo, Hi);
+    if Lo<iHi then Sort(Lo, iHi);
+  end;
+
+var
+  i,j:integer;
+begin
+  Result:=0;
+  for j:=1 to maxaudioeffektlayers do
+  begin
+    if not activelayer[j-1] then continue;
+
+    with mainform.Effektaudiodatei_record.layer[j] do
+      for i:=0 to length(effekt)-1 do
+        if (effekt[i].audioeffektposition>AFrom) and (effekt[i].audioeffektposition<=ATo) then
+        begin
+          if Result>=length(List) then
+            setlength(List, Result*2+16);
+          List[Result].Layer:=j;
+          List[Result].Index:=i;
+          List[Result].Position:=effekt[i].audioeffektposition;
+          inc(Result);
+        end;
+  end;
+  if Result>1 then
+    Sort(0, Result-1);
+end;
+
+procedure Taudioeffektplayerform.MarkEffectPassed(Layer, Effect:integer);
+begin
+  if Effect<length(_effektaudioeffektpassed[Layer]) then
+    _effektaudioeffektpassed[Layer][Effect]:=true;
+end;
+
+// Führt alle Effekte aus, die seit dem letzten Aufruf bis zur Position ATo fällig geworden sind.
+// Da der Bereich lückenlos an den vorherigen anschließt, geht auch dann kein Effekt verloren,
+// wenn der Timer zwischenzeitlich aufgehalten wurde.
+procedure Taudioeffektplayerform.ExecuteEffects(ATo:double);
+var
+  i,Count,Run:integer;
+  List:TEffectRefs;
+begin
+  if ATo<=EffectsDoneUntil then exit;
+
+  if not effekteein.Checked then
+  begin
+    EffectsDoneUntil:=ATo;
+    exit;
+  end;
+
+  Count:=CollectEffects(EffectsDoneUntil, ATo, List);
+  EffectsDoneUntil:=ATo;
+
+  Run:=EffectRun;
+  for i:=0 to Count-1 do
+  begin
+    // Ein Effekt kann selbst die Wiedergabe beenden oder eine andere Audiodatei laden
+    if Run<>EffectRun then break;
+    if List[i].Index>=length(mainform.Effektaudiodatei_record.layer[List[i].Layer].effekt) then continue;
+
+    MarkEffectPassed(List[i].Layer, List[i].Index);
+    try
+      PlayEffectScene(List[i].Layer, List[i].Index, false);
+    except
+    end;
+  end;
+end;
+
+procedure Taudioeffektplayerform.GetAudioeffektTimerTimer(Sender: TObject);
+var
+  i,j,Run:integer;
+  position,limit,jumpposition:double;
+  positionbytes:Int64;
+  dorepeat:boolean;
 begin
   if mainform.shutdown then
-    GetAudioeffektTimer.Enabled:=false;
-
-  if BASS_ChannelIsActive(audioeffektplayerform._chan[0]) = BASS_ACTIVE_PLAYING then
   begin
-    if sendtimecodetodll.Checked then
-      mainform.SendMSG(MSG_AUDIOEFFECTPLAYERTIMECODE, trunc(BASS_ChannelBytes2Seconds(_chan[0],BASS_ChannelGetPosition(_chan[0], BASS_POS_BYTE))*1000), 0);
+    GetAudioeffektTimer.Enabled:=false;
+    exit;
+  end;
 
-    position:=BASS_ChannelBytes2Seconds(audioeffektplayerform._chan[0],BASS_ChannelGetPosition(audioeffektplayerform._chan[0], BASS_POS_BYTE));
-    // Auf Effekt überprüfen
-    if effekteein.Checked then
-    begin
-      for j:=1 to maxaudioeffektlayers do
-      begin
-        if activelayer[j-1] then
-        begin
-          if maxaudioeffekte[j]>0 then
-          begin
-            for i:=maxaudioeffekte[j]-1 downto 0 do
-            begin
-              if (i<length(_effektaudioeffektpassed[j])) then
-              if (_effektaudioeffektpassed[j][i]=false) then
-              if (((mainform.Effektaudiodatei_record.layer[j].effekt[i].audioeffektposition<=position+(effektvorlaufzeit/1000)) and (mainform.Effektaudiodatei_record.layer[j].effekt[i].audioeffektposition>=position-(effektnachlaufzeit/1000)))) then
-              begin
-                _effektaudioeffektpassed[j][i]:=true;
-                try
-                  PlayEffectScene(j, i, false);
-                except
-                end;
-              end;
-            end;
-          end;
-        end;
-      end;
-    end;
+  if BASS_ChannelIsActive(_chan[0]) <> BASS_ACTIVE_PLAYING then exit;
 
-    // Auf Repeat-Sprungmarke überprüfen
-    if ((Repeataktiviert.Checked) and (BASS_ChannelIsActive(_chan[0]) = BASS_ACTIVE_PLAYING) and (mainform.Effektaudiodatei_record.repeatjump<=BASS_ChannelSeconds2Bytes(_chan[0],position)) and not (BASS_ChannelSeconds2Bytes(_chan[0],position)>mainform.Effektaudiodatei_record.repeatjump+100000)) then
+  positionbytes:=BASS_ChannelGetPosition(_chan[0], BASS_POS_BYTE);
+  position:=BASS_ChannelBytes2Seconds(_chan[0], positionbytes);
+
+  // Timecode weiterhin nur alle 50ms senden
+  if sendtimecodetodll.Checked and (GetTickCount-LastTimecodeTick>=45) then
+  begin
+    LastTimecodeTick:=GetTickCount;
+    mainform.SendMSG(MSG_AUDIOEFFECTPLAYERTIMECODE, trunc(position*1000), 0);
+  end;
+
+  // Auf Repeat-Sprungmarke überprüfen (auch wenn sie seit dem letzten Aufruf übersprungen wurde)
+  limit:=position;
+  dorepeat:=false;
+  if Repeataktiviert.Checked and (mainform.Effektaudiodatei_record.repeatjump<=positionbytes) then
+  begin
+    jumpposition:=BASS_ChannelBytes2Seconds(_chan[0], mainform.Effektaudiodatei_record.repeatjump);
+    if LastScanPosition<jumpposition then
     begin
-      for j:=1 to maxaudioeffektlayers do
+      dorepeat:=true;
+      limit:=jumpposition; // Effekte hinter der Sprungmarke nicht mehr ausführen
+    end else
+      dorepeat:=positionbytes<=mainform.Effektaudiodatei_record.repeatjump+100000;
+  end;
+  LastScanPosition:=position;
+
+  Run:=EffectRun;
+  ExecuteEffects(limit+(effektvorlaufzeit/1000));
+  if Run<>EffectRun then exit;
+
+  if dorepeat then
+  begin
+    position:=BASS_ChannelBytes2Seconds(_chan[0], mainform.Effektaudiodatei_record.repeatdestination);
+    for j:=1 to maxaudioeffektlayers do
+    begin
+      for i:=length(mainform.Effektaudiodatei_record.layer[j].effekt)-1 downto 0 do
       begin
-        for i:=maxaudioeffekte[j]-1 downto 0 do
+        if mainform.Effektaudiodatei_record.layer[j].effekt[i].audioeffektposition>position-0.001 then
         begin
-          if (BASS_ChannelSeconds2Bytes(_chan[0],mainform.Effektaudiodatei_record.layer[j].effekt[i].audioeffektposition)>mainform.Effektaudiodatei_record.repeatdestination) then
-          begin
+          if i<length(_effektaudioeffektpassed[j]) then
             _effektaudioeffektpassed[j][i]:=false;
-            if mainform.Effektaudiodatei_record.layer[j].effekt[i].UseIDScene then
-              mainform.StopSceneWithoutRecord(mainform.Effektaudiodatei_record.layer[j].effekt[i].ID);
-          end;
+          if mainform.Effektaudiodatei_record.layer[j].effekt[i].UseIDScene then
+            mainform.StopSceneWithoutRecord(mainform.Effektaudiodatei_record.layer[j].effekt[i].ID);
         end;
       end;
-        
-      BASS_ChannelSetPosition(_chan[0],mainform.Effektaudiodatei_record.repeatdestination, BASS_POS_BYTE);
-      BASS_ChannelSetPosition(_chan[1],mainform.Effektaudiodatei_record.repeatdestination, BASS_POS_BYTE);
-      BASS_ChannelSetPosition(_chan[2],mainform.Effektaudiodatei_record.repeatdestination, BASS_POS_BYTE);
-      BASS_ChannelSetPosition(_chan[3],mainform.Effektaudiodatei_record.repeatdestination, BASS_POS_BYTE);
-      LastPosition:=BASS_ChannelBytes2Seconds(_chan[0],BASS_ChannelGetPosition(_chan[0], BASS_POS_BYTE));
     end;
+
+    BASS_ChannelSetPosition(_chan[0],mainform.Effektaudiodatei_record.repeatdestination, BASS_POS_BYTE);
+    BASS_ChannelSetPosition(_chan[1],mainform.Effektaudiodatei_record.repeatdestination, BASS_POS_BYTE);
+    BASS_ChannelSetPosition(_chan[2],mainform.Effektaudiodatei_record.repeatdestination, BASS_POS_BYTE);
+    BASS_ChannelSetPosition(_chan[3],mainform.Effektaudiodatei_record.repeatdestination, BASS_POS_BYTE);
+    LastPosition:=CurrentPosition;
+    LastScanPosition:=LastPosition;
+    EffectsDoneUntil:=position-0.001; // Effekte genau auf der Zielmarke gehören zur Wiederholung
   end;
 end;
 

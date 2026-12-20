@@ -9342,11 +9342,6 @@ begin
     end;
     audioeffektplayerform.audioeffektfilenameboxChange(nil);
 
-    if scan then
-    begin
-      TScanThread.create(audioeffektplayerform._decodechan);
-    end;
-
     audioeffektplayerform._stereowaveform:=audioeffektplayerform.checkbox9.Checked;
 
     schedulerform.skripttimer_listbox.Clear;
@@ -15563,6 +15558,7 @@ begin
       BASS_ChannelSetPosition(audioeffektplayerform._chan[1],BASS_ChannelGetPosition(audioeffektplayerform._chan[0], BASS_POS_BYTE), BASS_POS_BYTE);
       BASS_ChannelSetPosition(audioeffektplayerform._chan[2],BASS_ChannelGetPosition(audioeffektplayerform._chan[0], BASS_POS_BYTE), BASS_POS_BYTE);
       BASS_ChannelSetPosition(audioeffektplayerform._chan[3],BASS_ChannelGetPosition(audioeffektplayerform._chan[0], BASS_POS_BYTE), BASS_POS_BYTE);
+      audioeffektplayerform.PositionChanged;
       exit;
     end;
     if IsEqualGUID(AktuellerBefehl.Typ,Befehlssystem[0].Steuerung[4].GUID) and EventFired then
@@ -18681,22 +18677,22 @@ begin
                 if (lowercase(mainform.devices[PositionInDeviceArray].kanaltyp[l])='pan') and (effektsequenzereffekte[i].Effektschritte[Schrittnummer].Devices[k].ChanActive[l]) then
                 begin
                   pan:=true;
-                  panchan:=k;
+                  panchan:=l;
                 end;
                 if (lowercase(mainform.devices[PositionInDeviceArray].kanaltyp[l])='tilt') and (effektsequenzereffekte[i].Effektschritte[Schrittnummer].Devices[k].ChanActive[l]) then
                 begin
                   tilt:=true;
-                  tiltchan:=k;
+                  tiltchan:=l;
                 end;
                 if (lowercase(mainform.devices[PositionInDeviceArray].kanaltyp[l])='panfine') and (effektsequenzereffekte[i].Effektschritte[Schrittnummer].Devices[k].ChanActive[l]) then
                 begin
                   panfine:=true;
-                  panfinechan:=k;
+                  panfinechan:=l;
                 end;
                 if (lowercase(mainform.devices[PositionInDeviceArray].kanaltyp[l])='tiltfine') and (effektsequenzereffekte[i].Effektschritte[Schrittnummer].Devices[k].ChanActive[l]) then
                 begin
                   tiltfine:=true;
-                  tiltfinechan:=k;
+                  tiltfinechan:=l;
                 end;
               end;
 

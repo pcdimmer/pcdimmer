@@ -4507,7 +4507,7 @@ object audioeffektplayerform: Taudioeffektplayerform
     Top = 105
   end
   object GetAudioeffektTimer: TSVATimer
-    Interval = 50
+    Interval = 10
     OnTimer = GetAudioeffektTimerTimer
     Left = 368
     Top = 105
