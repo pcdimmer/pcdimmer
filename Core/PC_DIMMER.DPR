@@ -126,7 +126,8 @@ uses
   usermgmtfrm in 'usermgmtfrm.pas' {usermgmtform},
   changeuserfrm in 'changeuserfrm.pas' {changeuserform},
   xtouchcontrolfrm in 'xtouchcontrolfrm.pas' {xtouchcontrolform},
-  elgatostreamdeckfrm in 'elgatostreamdeckfrm.pas' {elgatostreamdeckform};
+  elgatostreamdeckfrm in 'elgatostreamdeckfrm.pas' {elgatostreamdeckform},
+  TitleBarFix in 'TitleBarFix.pas';
 
 const
   sPC_DIMMERMutex = 'PC_DIMMER';
@@ -145,6 +146,24 @@ procedure TFixedHintWindow.CreateParams(var Params: TCreateParams);
 begin
   inherited;
   Params.WndParent := 0;
+end;
+
+var
+  OriginalAnimateWindow: TAnimateWindowProc;
+
+// Windows blendet Hints ueber ca. 100ms ein und haelt dabei den UI-Thread (und damit die Ausgabe) an.
+// Hint-Fenster daher sofort anzeigen, alle anderen Fenster wie bisher animieren.
+function AnimateWindowExceptHints(hWnd: HWND; dwTime: DWORD; dwFlags: DWORD): BOOL; stdcall;
+begin
+  if FindControl(hWnd) is THintWindow then
+  begin
+    if (dwFlags and AW_HIDE) <> 0 then
+      ShowWindow(hWnd, SW_HIDE)
+    else
+      ShowWindow(hWnd, SW_SHOWNOACTIVATE);
+    Result := True;
+  end else
+    Result := OriginalAnimateWindow(hWnd, dwTime, dwFlags);
 end;
 
 function AlreadyStarted: Boolean;
@@ -168,7 +187,13 @@ begin
   showtext:=true;
 
   Application.Initialize;
+  InstallTitleBarFix; // Klicks auf Titelleisten halten sonst den AutoFader an
   HintWindowClass := TFixedHintWindow; // Hint-Klasse überschreiben, da sonst bei HintShow Fenster in den Hintergrund gehen, da Parent von Desktop
+  if Assigned(AnimateWindowProc) then
+  begin
+    OriginalAnimateWindow := AnimateWindowProc;
+    AnimateWindowProc := AnimateWindowExceptHints;
+  end;
   Application.Title := 'PC_DIMMER';
   Application.HelpFile := 'pc_dimmer.pdf';
 
