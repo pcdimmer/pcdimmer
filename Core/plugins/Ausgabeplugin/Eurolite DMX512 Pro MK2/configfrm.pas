@@ -4,7 +4,7 @@ interface
 
 uses
   Windows, Messages, SysUtils, Variants, Classes, Graphics, Controls, Forms,
-  Dialogs, StdCtrls, CPDrv, ExtCtrls, Registry, CHHighResTimer, jpeg;
+  Dialogs, StdCtrls, ExtCtrls, Registry, jpeg, dmxsender;
 
 type
   TCallback = procedure(address,startvalue,endvalue,fadetime:integer);stdcall;
@@ -12,14 +12,12 @@ type
 
   TConfig = class(TForm)
     Label1: TLabel;
-    comport: TCommPortDriver;
     portchange: TComboBox;
     Label2: TLabel;
     ConfigOK: TButton;
     Abbrechen: TButton;
     Bevel1: TBevel;
     Label4: TLabel;
-    DMXValueRefreshTimer: TCHHighResTimer;
     Edit2: TEdit;
     Label7: TLabel;
     Label3: TLabel;
@@ -30,7 +28,6 @@ type
     Label5: TLabel;
     sendalwayscheck: TCheckBox;
     procedure FormShow(Sender: TObject);
-    procedure DMXValueRefreshTimerTimer(Sender: TObject);
     procedure input_number(var pos:integer; var s:string);
     procedure Edit2KeyUp(Sender: TObject; var Key: Word;
       Shift: TShiftState);
@@ -41,22 +38,27 @@ type
       Shift: TShiftState; X, Y: Integer);
   private
     { Private-Deklarationen }
-    sentbytes:Cardinal;
-    connectionproblem:boolean;
     TimerInterval:Cardinal;
+    DMXOutput:TDMXSender;
+    NotifyWnd:HWND;
+    DMXValues:TDMXValues;
+    HasValues:boolean;
+    CommitPending:boolean;
+    procedure NotifyWndProc(var Msg:TMessage);
+    procedure CommitValues;
+    procedure StartSender;
   public
     { Public-Deklarationen }
     comportnumber:integer;
-    baudrate:integer;
-    rs232_inframe:array of byte;
     RefreshDLLValues:TCallback;
     RefreshDLLEvent:TCallbackEvent;
     issending:boolean;
     shutdown:boolean;
-    rs232frame_new:array[0..517] of Byte;
-    maxchan:word;
-    NewDataForOutput:boolean;
+    constructor Create(AOwner:TComponent); override;
+    destructor Destroy; override;
     procedure Startup;
+    procedure StopSender;
+    procedure SetChannel(Channel:integer; Value:Byte);
   end;
 
 var
@@ -65,22 +67,24 @@ var
 implementation
 
 uses
-  JwaWinType,
   SetupApi, Cfg, CfgMgr32;
 
 {$R *.dfm}
+
+const
+  WM_COMMITVALUES = WM_USER+101;
 
 // Delphi wrapper for CM_Get_Device_ID
 
 function GetDeviceID(Inst: DEVINST): string;
 var
-  Buffer: PTSTR;
+  Buffer: PChar;
   Size: ULONG;
 begin
   CM_Get_Device_ID_Size(Size, Inst, 0);
   // Required! See DDK help for CM_Get_Device_ID
   Inc(Size);
-  Buffer := AllocMem(Size * SizeOf(TCHAR));
+  Buffer := AllocMem(Size * SizeOf(Char));
   CM_Get_Device_ID(Inst, Buffer, Size, 0);
   Result := Buffer;
   FreeMem(Buffer);
@@ -92,7 +96,7 @@ function GetRegistryPropertyString(PnPHandle: HDEVINFO; const DevData: TSPDevInf
 var
   BytesReturned: DWORD;
   RegDataType: DWORD;
-  Buffer: array [0..1023] of TCHAR;
+  Buffer: array [0..1023] of Char;
 begin
   BytesReturned := 0;
   RegDataType := 0;
@@ -126,49 +130,92 @@ begin
   edit2.Color:=clWindow;
 end;
 
-procedure TConfig.DMXValueRefreshTimerTimer(Sender: TObject);
-var
-  maxchan:Word;
+constructor TConfig.Create(AOwner:TComponent);
 begin
-{
-001 byte    Start of message delimiter, hex 7E.
-001 byte    Label to identify type of message. => 6
-001 byte    Data length LSB. Valid range for data length is 513
-001 byte    Data length MSB.
-512 byte    Data bytes.
-001 byte    End of message delimiter, hex E7.
+  inherited Create(AOwner);
+  TimerInterval:=DMX_MININTERVAL;
+  // eigenes Fenster, da das Handle des Formulars von der VCL neu erzeugt werden kann
+  NotifyWnd:=Classes.AllocateHWnd(NotifyWndProc);
+end;
 
-Package to port: 1-44Hz
-}
+destructor TConfig.Destroy;
+begin
+  // Der Sende-Thread wird in DLLDestroy beendet. Hier darf nicht auf ihn gewartet werden, da dieser
+  // Destruktor auch beim Entladen der DLL (unter dem Loader-Lock von Windows) aufgerufen wird.
+  Classes.DeallocateHWnd(NotifyWnd);
+  inherited Destroy;
+end;
 
-  if comport.Connected and (NewDataForOutput or sendalwayscheck.Checked) then
+procedure TConfig.StartSender;
+begin
+  StopSender;
+
+  // Solange der Thread läuft, darf die DLL nicht aus dem Speicher entfernt werden
+  LoadLibrary(PChar(GetModulePath));
+  DMXOutput:=TDMXSender.Create('\\.\COM'+inttostr(comportnumber), TimerInterval, sendalwayscheck.Checked, NotifyWnd);
+  if HasValues then
+    DMXOutput.SetValues(DMXValues);
+end;
+
+procedure TConfig.StopSender;
+begin
+  if DMXOutput=nil then exit;
+  FreeAndNil(DMXOutput);
+  FreeLibrary(HInstance); // Gegenstück zu LoadLibrary in StartSender
+end;
+
+// Wird von PC_DIMMER für jeden geänderten Kanal einzeln aufgerufen und muss daher schnell sein
+procedure TConfig.SetChannel(Channel:integer; Value:Byte);
+begin
+  if shutdown or (Channel<1) or (Channel>DMX_CHANNELS) then exit;
+  if HasValues and (DMXValues[Channel]=Value) then exit;
+
+  DMXValues[Channel]:=Value;
+  HasValues:=true;
+
+  // PC_DIMMER gibt zusammengehörige Änderungen (z.B. RGB oder Pan/Tilt) direkt nacheinander aus. Die Nachricht
+  // wird erst danach verarbeitet, so dass alle Änderungen gemeinsam in einem DMX-Frame landen.
+  if not CommitPending then
   begin
-    NewDataForOutput:=false;
+    CommitPending:=PostMessage(NotifyWnd, WM_COMMITVALUES, 0, 0);
+    if not CommitPending then
+      CommitValues;
+  end;
+end;
 
-    maxchan:=513;
+procedure TConfig.CommitValues;
+begin
+  CommitPending:=false;
+  if DMXOutput<>nil then
+    DMXOutput.SetValues(DMXValues);
+end;
 
-    rs232frame_new[0]:=Byte(StrToInt('$'+'7E'));    // "Start of message delimiter, hex 7E.
-    rs232frame_new[1]:=Byte(StrToInt('$'+'06'));    // Label to identify type of message. => 6
-    rs232frame_new[2]:=Byte(maxchan);               // Data length LSB. Valid range for data length is 513
-    rs232frame_new[3]:=Byte(maxchan shr 8);         // Data length MSB.
-    rs232frame_new[4]:=Byte(0);                     // DMX Startbyte
-
-    rs232frame_new[maxchan+4]:=Byte(StrToInt('$'+'E7'));   // End of message delimiter, hex E7.
-
-    sentbytes:=comport.SendData(@rs232frame_new, maxchan+5);
-    connectionproblem:=(sentbytes<>(maxchan+5));
-
-    if connectionproblem then
+procedure TConfig.NotifyWndProc(var Msg:TMessage);
+begin
+  case Msg.Msg of
+    WM_COMMITVALUES: CommitValues;
+    WM_DMXSENDERSTATUS:
     begin
-      statuslabel.Caption:='Verbindungsproblem!';
-      statuslabel.Font.Color:=clRed;
-      DMXValueRefreshTimer.Interval:=2000;
-    end else
-    begin
-      statuslabel.Caption:='Verbunden mit COM'+inttostr(comportnumber);
-      statuslabel.Font.Color:=clGreen;
-      DMXValueRefreshTimer.Interval:=TimerInterval;
+      // Nachrichten eines bereits beendeten Threads ignorieren
+      if (DMXOutput=nil) or (Msg.LParam<>Integer(DMXOutput)) then exit;
+      case Msg.WParam of
+        DMXSTATUS_CONNECTED:
+        begin
+          statuslabel.Caption:='Verbunden mit COM'+inttostr(comportnumber);
+          statuslabel.Font.Color:=clGreen;
+        end;
+        DMXSTATUS_ERROR:
+        begin
+          statuslabel.Caption:='Verbindungsproblem!';
+          statuslabel.Font.Color:=clRed;
+        end;
+      else
+        statuslabel.Caption:='Nicht verbunden...';
+        statuslabel.Font.Color:=clRed;
+      end;
     end;
+  else
+    Msg.Result:=DefWindowProc(NotifyWnd, Msg.Msg, Msg.WParam, Msg.LParam);
   end;
 end;
 
@@ -218,7 +265,8 @@ begin
     end;
 
     TimerInterval:=strtoint(Edit2.text);
-    DMXValueRefreshTimer.Interval:=TimerInterval;
+    if DMXOutput<>nil then
+      DMXOutput.Interval:=TimerInterval;
 
     LReg := TRegistry.Create;
     LReg.RootKey:=HKEY_CURRENT_USER;
@@ -289,23 +337,9 @@ begin
     else
       comportnumber:=strtoint(temp);
 
-    try
-      if comport.Connected then
-        comport.Disconnect;
-    except
-    end;
-
-    case comportnumber of
-      1: comport.port:=pnCOM1;   2: comport.port:=pnCOM2;
-      3: comport.port:=pnCOM3;   4: comport.port:=pnCOM4;
-      5: comport.port:=pnCOM5;   6: comport.port:=pnCOM6;
-      7: comport.port:=pnCOM7;   8: comport.port:=pnCOM8;
-      9: comport.port:=pnCOM9;   10: comport.port:=pnCOM10;
-      11: comport.port:=pnCOM11;   12: comport.port:=pnCOM12;
-      13: comport.port:=pnCOM13;   14: comport.port:=pnCOM14;
-      15: comport.port:=pnCOM15;   16: comport.port:=pnCOM16;
-    end;
-    comport.Connect;
+    statuslabel.Caption:='Verbinde mit COM'+inttostr(comportnumber)+'...';
+    statuslabel.Font.Color:=clWindowText;
+    StartSender; // Ergebnis wird per WM_DMXSENDERSTATUS gemeldet
 
     LReg := TRegistry.Create;
     LReg.RootKey:=HKEY_CURRENT_USER;
@@ -331,16 +365,6 @@ begin
     end;
     LReg.CloseKey;
     LReg.Free;
-  end;
-
-  if comport.Connected then
-  begin
-    statuslabel.Caption:='Verbunden mit COM'+inttostr(comportnumber);
-    statuslabel.Font.Color:=clGreen;
-  end else
-  begin
-    statuslabel.Caption:='Nicht verbunden...';
-    statuslabel.Font.Color:=clRed;
   end;
 end;
 
@@ -403,11 +427,10 @@ begin
 	          LReg.WriteInteger('COMPort',2);
 	        serialport:=LReg.ReadInteger('COMPort');
 	        if not LReg.ValueExists('Timerspeed') then
-            LReg.WriteInteger('Timerspeed',50);
+            LReg.WriteInteger('Timerspeed',DMX_MININTERVAL);
 	        TimerInterval:=LReg.ReadInteger('Timerspeed');
           if TimerInterval<=25 then
             TimerInterval:=25;
-          DMXValueRefreshTimer.Interval:=TimerInterval;
 	        if not LReg.ValueExists('Send always') then
             LReg.WriteBool('Send always',false);
 	        sendalwayscheck.Checked:=LReg.ReadBool('Send always');
@@ -418,11 +441,7 @@ begin
   LReg.CloseKey;
   LReg.Free;
 
-  try
-    if comport.Connected then
-      comport.Disconnect;
-  except
-  end;
+  StopSender; // sonst wäre der eigene Port bei der folgenden Suche belegt
 //{
 // COM-Ports von 1 bis 16 abklappern
 	portchange.Clear;
@@ -515,6 +534,9 @@ procedure TConfig.sendalwayscheckMouseUp(Sender: TObject;
 var
   LReg:TRegistry;
 begin
+    if DMXOutput<>nil then
+      DMXOutput.SendAlways:=sendalwayscheck.Checked;
+
     LReg := TRegistry.Create;
     LReg.RootKey:=HKEY_CURRENT_USER;
 

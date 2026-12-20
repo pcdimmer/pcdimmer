@@ -19,6 +19,7 @@ uses
   Windows,
   configfrm in 'configfrm.pas' {Config},
   aboutfrm in 'aboutfrm.pas' {About},
+  dmxsender in 'dmxsender.pas',
   messagesystem in '..\..\..\messagesystem.pas';
 
 {$R *.res}
@@ -40,11 +41,7 @@ begin
   try
 	  config.shutdown:=true;
 
-	  try
-      if config.comport.Connected then
-        Config.comport.Disconnect;
-	  except
-	  end;
+    config.StopSender;
 	  @config.RefreshDLLValues:=nil;
 	  @config.RefreshDLLEvent:=nil;
 	  Config.Release;
@@ -95,12 +92,7 @@ begin
   case MSG of
     MSG_ACTUALCHANNELVALUE:
     begin
-      if Data1>512 then exit;
-      if (config.shutdown=false) then
-      begin
-        config.rs232frame_new[Integer(Data1)+4]:=Byte(Data2);
-        config.NewDataForOutput:=true;
-      end;
+      config.SetChannel(Data1, Byte(Data2));
     end;
   end;
 end;

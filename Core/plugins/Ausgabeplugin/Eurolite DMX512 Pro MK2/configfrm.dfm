@@ -805,7 +805,7 @@ object Config: TConfig
     Width = 89
     Height = 21
     TabOrder = 3
-    Text = '50'
+    Text = '25'
     OnChange = Edit2Change
     OnKeyUp = Edit2KeyUp
   end
@@ -817,22 +817,5 @@ object Config: TConfig
     Caption = 'Ununterbrochen senden'
     TabOrder = 4
     OnMouseUp = sendalwayscheckMouseUp
-  end
-  object comport: TCommPortDriver
-    Port = pnCustom
-    PortName = '\\.\COM1'
-    BaudRate = brCustom
-    BaudRateValue = 250000
-    InputTimeout = 1024
-    Left = 240
-    Top = 56
-  end
-  object DMXValueRefreshTimer: TCHHighResTimer
-    OnTimer = DMXValueRefreshTimerTimer
-    Interval = 50
-    Accuracy = 0
-    Enabled = True
-    Left = 208
-    Top = 56
   end
 end
