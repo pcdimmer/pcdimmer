@@ -970,9 +970,6 @@ object leistungssteuerung: Tleistungssteuerung
     TabOrder = 10
     OnMouseUp = CheckBox1MouseUp
   end
-  object XPManifest1: TXPManifest
-    Left = 552
-  end
   object OpenDialog: TOpenDialog
     DefaultExt = '*.pcdlstg'
     Filter = 'PC_DIMMER Leistungsanzeige (*.pcdlstg)|*.pcdlstg'

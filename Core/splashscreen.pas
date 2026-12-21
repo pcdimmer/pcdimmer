@@ -4,7 +4,7 @@ interface
 
 uses
   Windows, Messages, SysUtils, Variants, Classes, Graphics, Controls, Forms,
-  Dialogs, ExtCtrls, StdCtrls, ComCtrls, GR32, PNGImage, XPMan,
+  Dialogs, ExtCtrls, StdCtrls, ComCtrls, GR32, PNGImage,
   gnugettext, SVATimer, pcdUtils;
 
 type

@@ -4,7 +4,7 @@ interface
 
 uses
   Windows, Messages, SysUtils, Variants, Classes, Graphics, Controls, Forms,
-  Dialogs, StdCtrls, jpeg, ExtCtrls, XPMan, Math, Buttons, Grids, Registry,
+  Dialogs, StdCtrls, jpeg, ExtCtrls, Math, Buttons, Grids, Registry,
   PngBitBtn, gnugettext;
 
 const
@@ -14,7 +14,6 @@ type
   Tleistungssteuerung = class(TForm)
     Label3: TLabel;
     Button1: TButton;
-    XPManifest1: TXPManifest;
     leistung_l1: TEdit;
     Label1: TLabel;
     Label2: TLabel;

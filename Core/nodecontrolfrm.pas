@@ -6,7 +6,7 @@ uses
   Windows, Messages, SysUtils, Variants, Classes, Graphics, Controls, Forms,
   Dialogs, ExtCtrls, StdCtrls, mbColorPickerControl, HSColorPicker,
   HexaColorPicker, HRingPicker, mbTrackBarPicker, VColorPicker,
-  HSLRingPicker, XPMan, Buttons, PngBitBtn, gnugettext, dxGDIPlusClasses,
+  HSLRingPicker, Buttons, PngBitBtn, gnugettext, dxGDIPlusClasses,
   Registry, Mask, JvExMask, JvSpin, HColorPicker, LColorPicker, pngimage,
   pcdUtils;
 

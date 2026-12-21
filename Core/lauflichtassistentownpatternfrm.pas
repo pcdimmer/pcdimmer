@@ -5,7 +5,7 @@ interface
 uses
   Windows, Messages, SysUtils, Variants, Classes, Graphics, Controls, Forms,
   Dialogs, ExtCtrls, TiledImage, StdCtrls, Mask, JvExMask, JvSpin, GR32,
-  ComCtrls, mbColorPickerControl, HSColorPicker, XPMan, GnuGetText, Menus,
+  ComCtrls, mbColorPickerControl, HSColorPicker, GnuGetText, Menus,
   HSLColorPicker, JvExExtCtrls, JvExtComponent, JvPanel, JvOfficeColorPanel,
   HSLRingPicker;
 

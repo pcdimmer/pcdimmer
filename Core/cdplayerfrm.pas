@@ -5,7 +5,7 @@ interface
 uses
   Windows, Messages, SysUtils, Variants, Classes, Graphics, Controls, Forms,
   Dialogs, bass, basscd, Registry, StdCtrls, Buttons, PngBitBtn,
-  ComCtrls, ExtCtrls, JvExComCtrls, JvComCtrls, PngImageList, XPMan, gnugettext;
+  ComCtrls, ExtCtrls, JvExComCtrls, JvComCtrls, PngImageList, gnugettext;
 
 const
   MAXDRIVES = 10; // maximale Anzahl der CD-Laufwerke für AudioCD-Player

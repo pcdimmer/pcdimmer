@@ -4,7 +4,7 @@ interface
 
 uses
   Windows, Messages, SysUtils, Variants, Classes, Graphics, Controls, Forms,
-  Dialogs, StdCtrls, jpeg, ExtCtrls, XPMan, ColorGrd, JvFullColorSpaces,
+  Dialogs, StdCtrls, jpeg, ExtCtrls, ColorGrd, JvFullColorSpaces,
   ComCtrls, Registry, messagesystem, Mask, JvExMask, JvSpin, pngimage, ScktComp,
   Grids, Buttons, PngBitBtn, Menus, szenenverwaltung, gnugettext,
   JvExControls, JvGradient;

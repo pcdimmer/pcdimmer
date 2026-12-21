@@ -5,7 +5,7 @@ interface
 uses
   Windows, Messages, SysUtils, Variants, Classes, Graphics, Controls, Forms,
   Dialogs, StdCtrls, pngimage, ExtCtrls, JvExControls, JvGradient, CheckLst,
-  gnugettext, Buttons, PngBitBtn, ComCtrls, PngImageList, XPMan, JvgListBox,
+  gnugettext, Buttons, PngBitBtn, ComCtrls, PngImageList, JvgListBox,
   JvExCheckLst, JvCheckListBox, GR32;
 
 type

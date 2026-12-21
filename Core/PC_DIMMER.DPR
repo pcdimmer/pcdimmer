@@ -134,7 +134,7 @@ const
 
 {$R *.RES}
 {$R 'resources.RES'}
-//{$R MANIFEST.RES}
+{$R PC_DIMMER_Manifest.RES} // nur Manifest: asInvoker + Common Controls 6 (ersetzt das XPMan-Manifest; manifest.res enthält zusätzlich ein MAINICON)
 
 type
   TFixedHintWindow = class(THintWindow)
