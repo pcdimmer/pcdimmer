@@ -195,7 +195,8 @@ begin
   FMEVPDLL := MEVPDLL;
   FCmdQueue := CmdQueue;
   FDasMevWriteDmx := DasMevWriteDmx;
-  FThreadWakeUp := TEvent.Create(nil, True, False, 'mevpthread.wakeup');
+  // Auto-Reset-Event (kein verlorenes Wecken zwischen WaitFor und ResetEvent) mit prozess-eindeutigem Namen
+  FThreadWakeUp := TEvent.Create(nil, False, False, 'mevpthread.wakeup.'+IntToStr(GetCurrentProcessId)+'.'+IntToHex(Cardinal(Self), 8));
 
   inherited Create(false);
 end;
@@ -344,7 +345,6 @@ begin
     if LQueueSize = 0 then
     begin
       FThreadWakeUp.WaitFor(10000);
-      FThreadWakeUp.ResetEvent;
     end;
   end;
 end;

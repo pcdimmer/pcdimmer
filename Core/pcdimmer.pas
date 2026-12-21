@@ -1098,6 +1098,7 @@ type
     datanames:string[255];
     SzenenablaufArray : array of array of TGUID;
     shutdown:boolean;
+    ClosingInProgress:boolean; // FormClose läuft bereits (Schutz gegen Wiedereintritt)
     showtipofday:boolean;
     showfirststeps:boolean;
     EnableHotKeys:boolean;
@@ -1228,6 +1229,8 @@ type
     procedure AddToOpenHistory(FileName: string);
     function SetThreadAffinityMaskByID(ID, AffinityMask: Cardinal): Boolean;
     procedure CreateEngine;
+    procedure StopWorkerThreads;
+    procedure StartupFormShow(Sender: TObject);
     function GetDeviceMapSignature:Cardinal;
     procedure InvalidateDeviceMap; // nach jeder Änderung an Geräteliste, Startadressen oder Kanaltypen aufrufen
     function FindDeviceEntry(Address:integer):integer;
@@ -1833,6 +1836,9 @@ begin
   // SPRACHE
   ///////////////////////////////
 
+  // wird für die Prüfung der Sprachdateien benötigt und muss daher vor deren Prüfung gesetzt sein
+  pcdimmerdirectory:=ExtractFilePath(paramstr(0));
+
   sprache:=GetWindowsLanguage;
 
   LReg := TPCDRegistry.Create;
@@ -1906,11 +1912,13 @@ begin
   dontstartaccu:=false;
   UseBilinearInterpolation:=true;
 
-  if GetKeyState(VK_LSHIFT) then LSHIFT:=true;//ShowMessage('L Shift Taste');
-  if GetKeyState(VK_RSHIFT) then RSHIFT:=true;//ShowMessage('R Shift Taste');
-  if GetKeyState(VK_ESCAPE) then ESCAPE:=true;//ShowMessage('Escape Taste');
-  if GetKeyState(VK_CONTROL) then CONTROL:=true;//ShowMessage('STRG Taste');
-  if GetKeyState(VK_MENU) then MENU:=true;//ShowMessage('ALT Taste');
+  // Lokale Variablen sind in Delphi nicht initialisiert: daher immer direkt zuweisen (sonst zufällige
+  // Startdialoge). GetAsyncKeyState liefert den tatsächlich aktuell gedrückten Zustand (Bit 15).
+  LSHIFT:=(Windows.GetAsyncKeyState(VK_LSHIFT) and $8000)<>0;
+  RSHIFT:=(Windows.GetAsyncKeyState(VK_RSHIFT) and $8000)<>0;
+  ESCAPE:=(Windows.GetAsyncKeyState(VK_ESCAPE) and $8000)<>0;
+  CONTROL:=(Windows.GetAsyncKeyState(VK_CONTROL) and $8000)<>0;
+  MENU:=(Windows.GetAsyncKeyState(VK_MENU) and $8000)<>0;
 
   if LSHIFT then
   begin
@@ -2038,15 +2046,8 @@ begin
   	debuglistbox.Items.SaveToFile(userdirectory+'\PC_DIMMER.log');
   except
 //    MessageDlg('PC_DIMMER kann nicht auf die Protokolldatei "PC_DIMMER.log" zugreifen!', mtError, [mbOk], 0);
-    ownmessageform.captionlbl.Caption:=_('Fehler in Protokolldatei');
-    ownmessageform.descriptionlbl.Caption:='';
-    ownmessageform.meldung.Clear;
-    ownmessageform.meldung.Lines.Add(_('PC_DIMMER kann nicht auf die Protokolldatei "PC_DIMMER.log" zugreifen!'));
-    ownmessageform.ClientHeight:=209;
-    ownmessageform.ClientWidth:=377;
-    ownmessageform.CancelBtn.Visible:=false;
-    ownmessageform.caption:=_('Fehler in Protokolldatei');
-    ownmessageform.showmodal;
+    // ownmessageform wird erst nach der Hauptform erzeugt und ist hier noch nil
+    MessageBox(Handle, PChar(String(_('PC_DIMMER kann nicht auf die Protokolldatei "PC_DIMMER.log" zugreifen!'))), PChar(String(_('Fehler in Protokolldatei'))), MB_ICONWARNING or MB_OK);
   end;
   DebugAdd('INIT: Using '+osversion+' Frontend.');
 
@@ -3268,6 +3269,14 @@ var
   funccall:function:boolean; stdcall;
   LReg:TPCDRegistry;
 begin
+  // Schutz gegen Wiedereintritt (z.B. erneuter Klick auf "Schließen" während Application.ProcessMessages)
+  if ClosingInProgress then
+  begin
+    Action:=caNone;
+    exit;
+  end;
+  ClosingInProgress:=true;
+
   if switchofflightsatshutdown then
   begin
     for i:=1 to lastchan do
@@ -3295,6 +3304,8 @@ begin
   // Timer beenden
   DebugAdd('SHUTDOWN: Closing Timers...');
   Engine.StopThread;
+  // Helper- und Akku-Thread beenden, BEVOR Fenster geschlossen/freigegeben werden, auf die sie zugreifen
+  StopWorkerThreads;
   AutoFader.Enabled:=false;
   BewegungsszenenTimer.Enabled:=false;
   audioeffektplayerform.audioeffekttimer.Enabled:=false;
@@ -3620,13 +3631,12 @@ begin
 // Power-Switch am Computer-Gehäuse wieder aktivieren
   powerbutton1.PowerOffEnable:=true;
 // Bildschirmhelligkeit wiederherstellen
-    if strtoint(brightnesseditribbon.text)<>128 then
-      repeat
-        if strtoint(brightnesseditribbon.text)<128 then
-          brightnesseditribbon.text:=inttostr(strtoint(brightnesseditribbon.text)+3);
-        if strtoint(brightnesseditribbon.text)>128 then
-          brightnesseditribbon.text:=inttostr(strtoint(brightnesseditribbon.text)-3);
-      until ((strtoint(brightnesseditribbon.text)>120) and (strtoint(brightnesseditribbon.text)<136));
+  // (ohne Endlosschleife und ohne Abbruch des Shutdowns bei ungültigem Text)
+  try
+    if StrToIntDef(brightnesseditribbon.text, 128)<>128 then
+      brightnesseditribbon.text:='128';
+  except
+  end;
 
 
   // Program-Plugins deaktivieren
@@ -3728,15 +3738,7 @@ begin
   inprogress.ProgressBar1.Position:=95;
   inprogress.Refresh;
 
-  // Wait for accu thread to stop
-  inprogress.filename.Caption:=_('Stoppe Akku-Thread...');
-  inprogress.ProgressBar1.Position:=97;
-  inprogress.Refresh;
-  WaitForSingleObject(accuThread.Handle, 4000);
-  inprogress.filename.Caption:=_('Stoppe Helper-Thread...');
-  inprogress.ProgressBar1.Position:=98;
-  inprogress.Refresh;
-  WaitForSingleObject(HelperThread.Handle, 4000);
+  // Akku- und Helper-Thread wurden bereits zu Beginn von FormClose in StopWorkerThreads beendet
 
   // Fenster löschen
 
@@ -9818,6 +9820,13 @@ procedure TMainform.FormCloseQuery(Sender: TObject; var CanClose: Boolean);
 var
   text:string;
 begin
+  // Beenden läuft bereits: keine weitere Rückfrage und kein zweiter Durchlauf von FormClose
+  if ClosingInProgress then
+  begin
+    CanClose:=false;
+    exit;
+  end;
+
   if not UserAccessGranted(2) then
   begin
     CanClose:=false;
@@ -10439,7 +10448,8 @@ constructor THelperThread.Create();
 begin
   inherited create(false);
   Priority := tpIdle;
-  FreeOnTerminate := true;
+  // wird in TMainform.StopWorkerThreads kontrolliert beendet und freigegeben
+  FreeOnTerminate := false;
 end;
 
 procedure THelperThread.Execute;
@@ -10705,7 +10715,7 @@ begin
     // End of Elgato StreamDeck
 
     sleep(50);
-  until mainform._killthreads;
+  until mainform._killthreads or Terminated;
 
   Terminate;
 end;
@@ -10738,7 +10748,8 @@ begin
   inherited create(false);
   FAccuEvent:=AccuEvent;
   Priority := tpIdle;
-  FreeOnTerminate := true;
+  // wird in TMainform.StopWorkerThreads kontrolliert beendet und freigegeben
+  FreeOnTerminate := false;
 end;
 
 function GetPowerStatus(var HasBattery: Boolean; var LoadStatusString: String;
@@ -10785,6 +10796,19 @@ var
   text:string;
   hasbattery:boolean;
   percent:integer;
+  SystemPowerStatus:TSystemPowerStatus;
+
+  // Wartet in kurzen Abschnitten, damit der Thread beim Beenden sofort reagiert.
+  // Liefert true, wenn der Thread beendet werden soll.
+  function SleepOrKill(ms:integer):boolean;
+  begin
+    while (ms>0) and (not mainform._killaccu) do
+    begin
+      sleep(100);
+      dec(ms, 100);
+    end;
+    result:=mainform._killaccu;
+  end;
 begin
   repeat
     if mainform._killaccu then
@@ -10793,8 +10817,7 @@ begin
     GetPowerStatus(hasbattery,text,percent);
     mainform.akkulevel:=percent;
 
-    sleep(3000);
-    if mainform._killaccu then
+    if SleepOrKill(3000) then
       Exit;
 
     if (text=_('Es existiert kein Akku')) or (percent<0) then
@@ -10803,12 +10826,14 @@ begin
       mainform._killaccu:=true;
     end;
 
-    if mainform.JvComputerInfoEx1.APM.LineStatus=alsOnline then
-      mainform.netzbetrieb:=true
+    // Netzbetrieb direkt über die WinAPI ermitteln (kein Zugriff auf VCL-/JVCL-Komponenten aus dem Thread)
+    if GetSystemPowerStatus(SystemPowerStatus) then
+      mainform.netzbetrieb:=(SystemPowerStatus.ACLineStatus=1)
     else
       mainform.netzbetrieb:=false;
 
-    sleep(1000);
+    if SleepOrKill(1000) then
+      Exit;
   until mainform._killaccu;
 end;
 
@@ -10820,6 +10845,33 @@ begin
   except
   end;
   Terminate;
+end;
+
+//-------------------------------------------------
+
+// Beendet Helper- und Akku-Thread kontrolliert. Darf mehrfach aufgerufen werden.
+procedure TMainform.StopWorkerThreads;
+  function WaitForWorker(Thread:TThread; const Name:string):boolean;
+  begin
+    result:=true;
+    if Thread=nil then exit;
+    Thread.Terminate;
+    result:=WaitForSingleObject(Thread.Handle, 5000)=WAIT_OBJECT_0;
+    if not result then
+      DebugAdd('SHUTDOWN: WARNING: '+Name+' did not stop within 5 seconds.', false);
+  end;
+begin
+  _killthreads:=true;
+  _killaccu:=true;
+
+  if WaitForWorker(HelperThread, 'HelperThread') then
+    FreeAndNil(HelperThread)
+  else
+    HelperThread:=nil; // Thread hängt noch (z.B. in HID-WriteFile): Objekt nicht freigeben, da es noch läuft
+  if WaitForWorker(accuThread, 'AccuThread') then
+    FreeAndNil(accuThread)
+  else
+    accuThread:=nil;
 end;
 
 //-------------------------------------------------
@@ -13443,6 +13495,44 @@ begin
 end;
 
 procedure TMainform.FormShow(Sender: TObject);
+begin
+  if shutdown or ClosingInProgress then exit;
+
+  // Startsequenz nur einmal ausführen. Das Flag wird sofort zurückgesetzt, damit ein erneuter Aufruf
+  // (z.B. über Application.OnRestore während eines modalen Dialogs) nicht ein zweites Mal startet.
+  if not FirstStartAfterCreate then
+    Exit;
+  FirstStartAfterCreate:=false;
+
+  try
+    StartupFormShow(Sender);
+  except
+    // Start abgebrochen: Splashscreen entfernen, damit das Programm nicht "hängend" wirkt.
+    // Danach wird der Fehler an die normale Fehlerbehandlung weitergereicht.
+    DebugAdd('INIT: ERROR: Startup aborted in FormShow!');
+    case splashscreenvalue of
+      1:
+      begin
+        fadesplash:=false;
+        if splash<>nil then
+          splash.Close;
+      end;
+      2:
+      begin
+        if splashscreen2<>nil then
+        begin
+          splashscreen2.close;
+          splashscreen2.Release;
+          splashscreen2:=nil;
+        end;
+      end;
+    end;
+    startingup:=false;
+    raise;
+  end;
+end;
+
+procedure TMainform.StartupFormShow(Sender: TObject);
 var
 	LReg:TPCDRegistry;
   i,j,k,l,m,Count,Count2,Count3:integer;
@@ -13465,11 +13555,6 @@ var
   PNG:TPNGObject;
   BMP32:TBitmap32;
 begin
-  if shutdown then exit;
-
-  if not FirstStartAfterCreate then
-    Exit;
-
   currentprojectversion := actualprojectversion;
 
   // Konstanten für Ribbon setzen, damit Ribbons nicht bei Doppelklick verschwinden
@@ -14275,9 +14360,9 @@ begin
       SplashAddText(_('Lade Datei...')+ExtractFileName(paramstr(i)));
       DebugAdd('FILE: Loading PC_DIMMER-File: '+paramstr(i));
 
-      if (paramstr(i)<>'/nosplash') or (paramstr(i)<>'/sp1') or (paramstr(i)<>'/sp2') or (paramstr(i)<>'/debug') or
-        (paramstr(i)<>'/noaccu') or (paramstr(i)<>'/noproject') or (paramstr(i)<>'/minimized') or (paramstr(i)<>'/restorelastvalues') or
-        (paramstr(i)<>'/starttimer') or (paramstr(i)<>'/loadfastsave') then
+      if (paramstr(i)<>'/nosplash') and (paramstr(i)<>'/sp1') and (paramstr(i)<>'/sp2') and (paramstr(i)<>'/debug') and
+        (paramstr(i)<>'/noaccu') and (paramstr(i)<>'/noproject') and (paramstr(i)<>'/minimized') and (paramstr(i)<>'/restorelastvalues') and
+        (paramstr(i)<>'/starttimer') and (paramstr(i)<>'/loadfastsave') then
         OpenPCDIMMERFile(paramstr(i));
     end;
   end;
